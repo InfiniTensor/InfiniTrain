@@ -11,6 +11,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -41,26 +42,30 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
   // output[M, N] = input[M, 1] * other.T[1, N]
   // output.T[N, M] = other[N, 1] * input.T[1, M]
   // This is a GEMM with k=1: C[N,M] = A[N,1] * B[1,M]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(N),
-                                        .n = static_cast<int>(M),
-                                        .k = 1,
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(N),
-                                        .B = input->DataPtr(),
-                                        .ldb = 1,
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(N),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = 1,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
-
+  const auto left = ReadDense(input.get());
+  const auto right = ReadDense(other.get(), dtype);
+  WriteOutput(*output, [&](void *out) {
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = GemmTranspose::kNoTranspose,
+            .trans_b = GemmTranspose::kNoTranspose,
+            .m = static_cast<int>(N),
+            .n = static_cast<int>(M),
+            .k = 1,
+            .A = right.data,
+            .lda = static_cast<int>(N),
+            .B = left.data,
+            .ldb = 1,
+            .C = out,
+            .ldc = static_cast<int>(N),
+            .alpha = 1.0f,
+            .beta = 0.0f,
+            .batch_count = 1,
+            .input_dtype = dtype,
+            .output_dtype = dtype,
+        });
+  });
   return output;
 }
 
@@ -110,93 +115,95 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
 
   auto device = input->GetDevice();
 
-  switch (promoted_type) {
-    case DataType::kFLOAT32: {
-      // grad_input[M] = grad_output[M, N] × other[N]
-      SgemvCuda(
-          device,
-          SgemvParams{
-              .trans = GemmTranspose::kTranspose,
-              .m = static_cast<int>(N),
-              .n = static_cast<int>(M),
-              .A = static_cast<const float *>(grad_output_promoted->DataPtr()),
-              .lda = static_cast<int>(N),
-              .x = static_cast<const float *>(other_promoted->DataPtr()),
-              .y = static_cast<float *>(grad_input->DataPtr()),
-          });
+  const auto left = ReadDense(input_promoted.get());
+  const auto right = ReadDense(other_promoted.get());
+  const auto seed = ReadDense(grad_output_promoted.get());
+  WriteOutput(*grad_input, [&](void *dx) {
+    WriteOutput(*grad_other, [&](void *dy) {
+      switch (promoted_type) {
+        case DataType::kFLOAT32: {
+          // grad_input[M] = grad_output[M, N] × other[N]
+          SgemvCuda(device, SgemvParams{
+                                .trans = GemmTranspose::kTranspose,
+                                .m = static_cast<int>(N),
+                                .n = static_cast<int>(M),
+                                .A = static_cast<const float *>(seed.data),
+                                .lda = static_cast<int>(N),
+                                .x = static_cast<const float *>(right.data),
+                                .y = static_cast<float *>(dx),
+                            });
 
-      // grad_other[N] = grad_output.T[N, M] × input[M]
-      SgemvCuda(
-          device,
-          SgemvParams{
-              .trans = GemmTranspose::kNoTranspose,
-              .m = static_cast<int>(N),
-              .n = static_cast<int>(M),
-              .A = static_cast<const float *>(grad_output_promoted->DataPtr()),
-              .lda = static_cast<int>(N),
-              .x = static_cast<const float *>(input_promoted->DataPtr()),
-              .y = static_cast<float *>(grad_other->DataPtr()),
-          });
-      break;
-    }
-    case DataType::kBFLOAT16: {
-      // bf16: cublasSgemv does not support bf16; use Gemm (GEMM with k=M or
-      // k=N).
+          // grad_other[N] = grad_output.T[N, M] × input[M]
+          SgemvCuda(device, SgemvParams{
+                                .trans = GemmTranspose::kNoTranspose,
+                                .m = static_cast<int>(N),
+                                .n = static_cast<int>(M),
+                                .A = static_cast<const float *>(seed.data),
+                                .lda = static_cast<int>(N),
+                                .x = static_cast<const float *>(left.data),
+                                .y = static_cast<float *>(dy),
+                            });
+          break;
+        }
+        case DataType::kBFLOAT16: {
+          // bf16: cublasSgemv does not support bf16; use Gemm (GEMM with k=M or
+          // k=N).
 
-      // grad_input[M] = grad_output[M, N] × other[N]
-      // grad_input.T[1, M] = other.T[1, N] × grad_output.T[N, M]
-      // C[1,M] = A[1,N] * B[N,M]
-      Dispatcher::Instance().Call<void>(
-          {device.type(), "Gemm"}, device,
-          GemmParams{
-              .trans_a = GemmTranspose::kNoTranspose,
-              .trans_b = GemmTranspose::kNoTranspose,
-              .m = 1,
-              .n = static_cast<int>(M),
-              .k = static_cast<int>(N),
-              .A = other_promoted->DataPtr(),
-              .lda = 1,
-              .B = grad_output_promoted->DataPtr(),
-              .ldb = static_cast<int>(N),
-              .C = grad_input->DataPtr(),
-              .ldc = 1,
-              .alpha = 1.0f,
-              .beta = 0.0f,
-              .batch_count = 1,
-              .input_dtype = promoted_type,
-              .output_dtype = output_dtype,
-          });
+          // grad_input[M] = grad_output[M, N] × other[N]
+          // grad_input.T[1, M] = other.T[1, N] × grad_output.T[N, M]
+          // C[1,M] = A[1,N] * B[N,M]
+          Dispatcher::Instance().Call<void>(
+              {device.type(), "Gemm"}, device,
+              GemmParams{
+                  .trans_a = GemmTranspose::kNoTranspose,
+                  .trans_b = GemmTranspose::kNoTranspose,
+                  .m = 1,
+                  .n = static_cast<int>(M),
+                  .k = static_cast<int>(N),
+                  .A = right.data,
+                  .lda = 1,
+                  .B = seed.data,
+                  .ldb = static_cast<int>(N),
+                  .C = dx,
+                  .ldc = 1,
+                  .alpha = 1.0f,
+                  .beta = 0.0f,
+                  .batch_count = 1,
+                  .input_dtype = promoted_type,
+                  .output_dtype = output_dtype,
+              });
 
-      // grad_other[N] = grad_output.T[N, M] × input[M]
-      // grad_other.T[1, N] = input.T[1, M] × grad_output[M, N]
-      // C[1,N] = A[1,M] * B[M,N]  (B stored as grad_output.T[N,M], so ldb=N,
-      // trans_b=T)
-      Dispatcher::Instance().Call<void>(
-          {device.type(), "Gemm"}, device,
-          GemmParams{
-              .trans_a = GemmTranspose::kNoTranspose,
-              .trans_b = GemmTranspose::kTranspose,
-              .m = 1,
-              .n = static_cast<int>(N),
-              .k = static_cast<int>(M),
-              .A = input_promoted->DataPtr(),
-              .lda = 1,
-              .B = grad_output_promoted->DataPtr(),
-              .ldb = static_cast<int>(N),
-              .C = grad_other->DataPtr(),
-              .ldc = 1,
-              .alpha = 1.0f,
-              .beta = 0.0f,
-              .batch_count = 1,
-              .input_dtype = promoted_type,
-              .output_dtype = output_dtype,
-          });
-      break;
-    }
-    default:
-      LOG(FATAL) << "CUDA OuterBackward: unsupported dtype";
-  }
-
+          // grad_other[N] = grad_output.T[N, M] × input[M]
+          // grad_other.T[1, N] = input.T[1, M] × grad_output[M, N]
+          // C[1,N] = A[1,M] * B[M,N]  (B stored as grad_output.T[N,M], so
+          // ldb=N, trans_b=T)
+          Dispatcher::Instance().Call<void>(
+              {device.type(), "Gemm"}, device,
+              GemmParams{
+                  .trans_a = GemmTranspose::kNoTranspose,
+                  .trans_b = GemmTranspose::kTranspose,
+                  .m = 1,
+                  .n = static_cast<int>(N),
+                  .k = static_cast<int>(M),
+                  .A = left.data,
+                  .lda = 1,
+                  .B = seed.data,
+                  .ldb = static_cast<int>(N),
+                  .C = dy,
+                  .ldc = 1,
+                  .alpha = 1.0f,
+                  .beta = 0.0f,
+                  .batch_count = 1,
+                  .input_dtype = promoted_type,
+                  .output_dtype = output_dtype,
+              });
+          break;
+        }
+        default:
+          LOG(FATAL) << "CUDA OuterBackward: unsupported dtype";
+      }
+    });
+  });
   return {grad_input, grad_other};
 }
 

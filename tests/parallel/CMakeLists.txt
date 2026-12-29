@@ -27,6 +27,12 @@ set_tests_properties(ContextParallelLayout.Contiguous ContextParallelLayout.Sing
   PROPERTIES LABELS cpu TIMEOUT 30)
 
 if(USE_CUDA AND USE_NCCL)
+  add_test(NAME SequenceParallelCUDA.BatchOrder
+    COMMAND test_context_parallel --gtest_filter=SequenceParallelTest.*
+      --context-parallel=1 --tensor-parallel=2)
+  set_tests_properties(SequenceParallelCUDA.BatchOrder PROPERTIES
+    LABELS "cuda;accelerator;hardware" RUN_SERIAL TRUE TIMEOUT 120)
+
   function(add_cp_attention_test name cp_size tp_size mode hierarchy layout)
     add_test(NAME ContextParallelCUDA.${name}
       COMMAND test_context_parallel --gtest_filter=ContextParallelAttentionTest.*

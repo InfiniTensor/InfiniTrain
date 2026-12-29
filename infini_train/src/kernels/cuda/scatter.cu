@@ -11,6 +11,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -58,19 +59,26 @@ std::shared_ptr<Tensor> ScatterForward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  CUDA_CHECK(
-      cudaMemsetAsync(output->DataPtr(), 0, output->SizeInBytes(), stream));
   const int threads = 256;
   const int blocks = static_cast<int>(((rows * topk) + threads - 1) / threads);
   core::cuda::DispatchCudaFunc<
       DataTypeList<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>>(
       {values->Dtype()},
-      [=]<typename T>() {
-        ScatterForwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(values->DataPtr()),
-            static_cast<const int64_t *>(indices->DataPtr()),
-            static_cast<T *>(output->DataPtr()), rows, topk, num_experts);
-        CUDA_CHECK(cudaGetLastError());
+      [&]<typename T>() {
+        const auto values_read = ReadDense(values.get());
+        const auto indices_read = ReadDense(indices.get());
+        WriteOutput(*output, [&](void *ptr) {
+          if (output->SizeInBytes() > 0) {
+            CUDA_CHECK(cudaMemsetAsync(ptr, 0, output->SizeInBytes(), stream));
+          }
+          if (blocks > 0) {
+            ScatterForwardKernel<T><<<blocks, threads, 0, stream>>>(
+                static_cast<const T *>(values_read.data),
+                static_cast<const int64_t *>(indices_read.data),
+                static_cast<T *>(ptr), rows, topk, num_experts);
+            CUDA_CHECK(cudaGetLastError());
+          }
+        });
       },
       "CUDA ScatterForward");
   return output;
@@ -119,11 +127,17 @@ std::shared_ptr<Tensor> ScatterBackward(
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       grad_output->Dtype(),
-      [=]<typename T>() {
-        ScatterBackwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<const int64_t *>(indices->DataPtr()),
-            static_cast<T *>(grad_values->DataPtr()), rows, topk, num_experts);
+      [&]<typename T>() {
+        const auto grad_output_read = ReadDense(grad_output.get());
+        const auto indices_read = ReadDense(indices.get());
+        WriteOutput(*grad_values, [&](void *ptr) {
+          if (blocks > 0) {
+            ScatterBackwardKernel<T><<<blocks, threads, 0, stream>>>(
+                static_cast<const T *>(grad_output_read.data),
+                static_cast<const int64_t *>(indices_read.data),
+                static_cast<T *>(ptr), rows, topk, num_experts);
+          }
+        });
       },
       "CUDA ScatterBackward");
 

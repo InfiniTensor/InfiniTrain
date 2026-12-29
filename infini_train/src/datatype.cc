@@ -27,6 +27,10 @@ namespace detail {
 // ---------------------------
 uint16_t FloatToBf16Bits(float value) {
   const uint32_t bits = std::bit_cast<uint32_t>(value);
+  // Rounding a NaN payload can carry into the exponent or erase it.
+  // Keep the sign and high payload bits, and quiet even a low-only payload.
+  if ((bits & 0x7fffffffu) > 0x7f800000u)
+    return static_cast<uint16_t>((bits >> 16) | 0x0040u);
   const uint32_t lsb = (bits >> 16) & 1u;
   const uint32_t rounding_bias = 0x7fffu + lsb;
   return static_cast<uint16_t>((bits + rounding_bias) >> 16);

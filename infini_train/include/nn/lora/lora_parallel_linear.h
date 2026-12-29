@@ -16,6 +16,12 @@ class Tensor;
 
 namespace infini_train::nn::lora {
 
+namespace detail {
+// Rank-major, contiguous LoRA-A column shards for ProcessGroup::Scatter.
+std::vector<std::shared_ptr<Tensor>> SplitLoRAColumnsForScatter(
+    const std::shared_ptr<Tensor> &weight, int64_t local_columns);
+}  // namespace detail
+
 // LoRA wrapper for ColumnParallelLinear
 // Weight shape: [out_features_per_partition, in_features]
 // LoRA A: [rank, in_features] - replicated across TP ranks (implemented as

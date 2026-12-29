@@ -203,14 +203,14 @@ void DistributedOptimizer::ZeroGrad(bool set_to_none) {
   }
 }
 
-void DistributedOptimizer::set_learning_rate(float lr) {
+void DistributedOptimizer::set_learning_rate(double lr) {
   Optimizer::set_learning_rate(lr);
   if (base_optimizer_) {
     base_optimizer_->set_learning_rate(lr);
   }
 }
 
-float DistributedOptimizer::learning_rate() const {
+double DistributedOptimizer::learning_rate() const {
   if (base_optimizer_) {
     return base_optimizer_->learning_rate();
   }

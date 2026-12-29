@@ -109,6 +109,22 @@ To view available runtime options:
 `--help` shows only the model's options. Use `--helpfull` to include all options
 from third-party libraries.
 
+### Shared tensor views
+
+See the [Tensor View and Stride technical report (中文)](docs/tensor_view/README.md)
+for layout examples, CPU and CUDA results, known limitations and reproduction steps.
+
+Slice and transpose share storage by default. To use copying transforms, set
+`infini_train::LayoutGuard guard({.shared_views = false});` before constructing
+the graph. The guard restores the previous policy on scope exit. The policy is
+thread-local and each new thread starts with sharing enabled.
+
+In shared mode, `Sum` requires a floating-point input and the last axis.
+Activation checkpointing defaults to reentrant mode to preserve saved tensor
+versions. This mode supports a single output. Pass tensors that must be checked
+for changes as explicit checkpoint inputs. For non-reentrant saved-tensor
+hooks, construct the graph with sharing disabled.
+
 ### Getting Started
 
 #### Prepare Datasets and Weights

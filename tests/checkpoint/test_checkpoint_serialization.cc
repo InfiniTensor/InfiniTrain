@@ -1,15 +1,19 @@
 #include <stddef.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,6 +27,7 @@
 #include "infini_train/include/checkpoint/save_planner.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/lora/lora_config.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/linear.h"
@@ -238,6 +243,341 @@ TEST_P(CheckpointSerializationTest, SaveAndLoadModelFP32) {
 
   test::ExpectTensorNear(model2->parameter("weight"), 0.42f, 1e-6f);
 
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(CheckpointSerializationTest, ReviewAdamRestoresSkippedParameterStep) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      (IsAccelerator() ? "test_adam_skip_gpu" : "test_adam_skip_cpu");
+  std::filesystem::remove_all(dir);
+  auto model = std::make_shared<NamedParameterModule>();
+  auto make = [&] {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                      DataType::kFLOAT32, GetDevice());
+    t->Fill(1.0f);
+    return t;
+  };
+  auto p = make();
+  auto q = make();
+  model->AddParameter("p", p);
+  model->AddParameter("q", q);
+  auto wrapped = std::make_shared<CheckpointWrapper>(model);
+  auto adam = optimizers::Adam::CreateNamed(0.1)(wrapped->NamedParameters());
+  p->set_grad(make());
+  adam->Step();
+  adam->ZeroGrad();
+  TrainerState state{.global_step = 1};
+  Checkpoint::Save(dir, *wrapped, adam.get(), state, nullptr);
+
+  auto restored = optimizers::Adam::CreateNamed(0.1)(model->NamedParameters());
+  Checkpoint::Load(dir, *model, restored.get(), state, nullptr);
+  q->set_grad(make());
+  restored->Step();
+  test::ExpectTensorFloatEqual(q, 0.9f);
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(CheckpointSerializationTest, ReviewAdamStepMetadataRejectsFloat) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      (IsAccelerator() ? "test_adam_type_gpu" : "test_adam_type_cpu");
+  std::filesystem::remove_all(dir);
+  auto make = [&](float value) {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                      DataType::kFLOAT32, GetDevice());
+    t->Fill(value);
+    return t;
+  };
+  auto p = make(1.0f);
+  auto model = std::make_shared<NamedParameterModule>();
+  model->AddParameter("p", p);
+  auto adam = optimizers::Adam::CreateNamed(0.1)(model->NamedParameters());
+  adam->Step();  // no grad: global adam.t=1, per-parameter adam.t.p=0
+  TrainerState state{.global_step = 1};
+  Checkpoint::Save(dir, *model, adam.get(), state, nullptr);
+  const auto metadata = Checkpoint::LoadMetadata(dir);
+
+  auto check_rejected = [&](const Checkpoint::CheckpointMetadata &invalid) {
+    Checkpoint::SaveMetadataFile(dir / checkpoint::kMetadataFilename, invalid);
+    auto p2 = make(2.0f);
+    auto model2 = std::make_shared<NamedParameterModule>();
+    model2->AddParameter("p", p2);
+    auto restored =
+        optimizers::Adam::CreateNamed(0.1)(model2->NamedParameters());
+    p2->set_grad(make(1.0f));
+    restored->Step();
+    restored->ZeroGrad();
+    const auto before = restored->StateDict();
+    const auto first = before.at("adam.m.p");
+    const auto version = first->StorageVersion();
+    TrainerState loaded{};
+    EXPECT_THROW(
+        Checkpoint::Load(dir, *model2, restored.get(), loaded, nullptr),
+        std::invalid_argument);
+    const auto after = restored->StateDict();
+    const auto t_cpu = after.at("adam.t")->To(Device());
+    EXPECT_EQ(*static_cast<const int64_t *>(t_cpu.DataPtr()), 1);
+    EXPECT_FALSE(after.contains("adam.t.p"));
+    EXPECT_EQ(after.at("adam.m.p"), first);
+    EXPECT_EQ(first->StorageVersion(), version);
+    test::ExpectTensorFloatEqual(first, 0.1f);
+  };
+
+  for (const auto &key : {"adam.t", "adam.t.p"}) {
+    // Same 8-byte payload as INT64: must not silently cast FP64 -> INT64.
+    {
+      auto invalid = metadata;
+      size_t changed = 0;
+      for (auto &entry : invalid.tensors) {
+        if (entry.key == key) {
+          entry.dtype_str = kDataTypeToDesc.at(DataType::kFLOAT64);
+          ++changed;
+        }
+      }
+      ASSERT_EQ(changed, 1);
+      check_rejected(invalid);
+    }
+    // 4-byte FP32 with matching byte_size: must not silently cast FP32 ->
+    // INT64.
+    {
+      auto invalid = metadata;
+      size_t changed = 0;
+      for (auto &entry : invalid.tensors) {
+        if (entry.key == key) {
+          entry.dtype_str = kDataTypeToDesc.at(DataType::kFLOAT32);
+          entry.byte_size = sizeof(float);
+          ++changed;
+        }
+      }
+      ASSERT_EQ(changed, 1);
+      check_rejected(invalid);
+    }
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(CheckpointSerializationTest,
+       ReviewAdamStepMetadataRejectsShapeSizeAndMissing) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   (IsAccelerator() ? "test_adam_meta_shape_gpu"
+                                    : "test_adam_meta_shape_cpu");
+  std::filesystem::remove_all(dir);
+  auto make = [&](float value) {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                      DataType::kFLOAT32, GetDevice());
+    t->Fill(value);
+    return t;
+  };
+  auto p = make(1.0f);
+  auto model = std::make_shared<NamedParameterModule>();
+  model->AddParameter("p", p);
+  auto adam = optimizers::Adam::CreateNamed(0.1)(model->NamedParameters());
+  adam->Step();  // global adam.t=1, per-parameter adam.t.p=0
+  TrainerState state{.global_step = 1};
+  Checkpoint::Save(dir, *model, adam.get(), state, nullptr);
+  const auto metadata = Checkpoint::LoadMetadata(dir);
+
+  auto check_rejected = [&](const Checkpoint::CheckpointMetadata &invalid) {
+    Checkpoint::SaveMetadataFile(dir / checkpoint::kMetadataFilename, invalid);
+    auto p2 = make(2.0f);
+    auto model2 = std::make_shared<NamedParameterModule>();
+    model2->AddParameter("p", p2);
+    auto restored =
+        optimizers::Adam::CreateNamed(0.1)(model2->NamedParameters());
+    p2->set_grad(make(1.0f));
+    restored->Step();
+    restored->ZeroGrad();
+    const auto first = restored->StateDict().at("adam.m.p");
+    const auto version = first->StorageVersion();
+    TrainerState loaded{};
+    EXPECT_THROW(
+        Checkpoint::Load(dir, *model2, restored.get(), loaded, nullptr),
+        std::invalid_argument);
+    const auto after = restored->StateDict();
+    const auto t_cpu = after.at("adam.t")->To(Device());
+    EXPECT_EQ(*static_cast<const int64_t *>(t_cpu.DataPtr()), 1);
+    EXPECT_EQ(after.at("adam.m.p"), first);
+    EXPECT_EQ(first->StorageVersion(), version);
+    test::ExpectTensorFloatEqual(first, 0.1f);
+  };
+
+  for (const auto &key : {"adam.t", "adam.t.p"}) {
+    // Mismatched dtype/byte_size (fp32 with 8 bytes).
+    {
+      auto invalid = metadata;
+      for (auto &entry : invalid.tensors) {
+        if (entry.key == key) {
+          entry.dtype_str = kDataTypeToDesc.at(DataType::kFLOAT32);
+          entry.byte_size = sizeof(int64_t);
+        }
+      }
+      check_rejected(invalid);
+    }
+    // Wrong byte_size for INT64 scalar.
+    {
+      auto invalid = metadata;
+      for (auto &entry : invalid.tensors) {
+        if (entry.key == key) {
+          entry.byte_size = sizeof(float);
+        }
+      }
+      check_rejected(invalid);
+    }
+    // Non-scalar global_shape / local_shape.
+    {
+      auto invalid = metadata;
+      for (auto &entry : invalid.tensors) {
+        if (entry.key == key) {
+          entry.global_shape = {1};
+          entry.local_shape = {1};
+          entry.global_offset = {0};
+          entry.axis_fragmentations = {1};
+        }
+      }
+      check_rejected(invalid);
+    }
+  }
+  // Missing global adam.t entry.
+  {
+    auto invalid = metadata;
+    std::erase_if(invalid.tensors, [](const auto &entry) {
+      return entry.key == optimizers::kAdamStepKey;
+    });
+    check_rejected(invalid);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(CheckpointSerializationTest,
+       ReviewAdamCheckpointResetsStaleSkippedHistoryAndAllowsSGD) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      (IsAccelerator() ? "test_adam_reset_sgd_gpu" : "test_adam_reset_sgd_cpu");
+  std::filesystem::remove_all(dir);
+  auto make = [&](float value) {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                      DataType::kFLOAT32, GetDevice());
+    t->Fill(value);
+    return t;
+  };
+  // Save dense Adam checkpoint with adam.t=1 and no adam.t.p.
+  {
+    auto p = make(1.0f);
+    auto model = std::make_shared<NamedParameterModule>();
+    model->AddParameter("p", p);
+    auto adam = optimizers::Adam::CreateNamed(0.1)(model->NamedParameters());
+    p->set_grad(make(1.0f));
+    adam->Step();
+    adam->ZeroGrad();
+    ASSERT_FALSE(adam->StateDict().contains("adam.t.p"));
+    TrainerState state{.global_step = 1};
+    Checkpoint::Save(dir, *model, adam.get(), state, nullptr);
+  }
+  // Load into an Adam instance that previously skipped p twice (t=2, t.p=0).
+  {
+    auto p = make(0.0f);
+    auto model = std::make_shared<NamedParameterModule>();
+    model->AddParameter("p", p);
+    auto restored =
+        optimizers::Adam::CreateNamed(0.1)(model->NamedParameters());
+    restored->Step();
+    restored->Step();
+    ASSERT_TRUE(restored->StateDict().contains("adam.t.p"));
+    TrainerState loaded{};
+    Checkpoint::Load(dir, *model, restored.get(), loaded, nullptr);
+    const auto state = restored->StateDict();
+    const auto t_cpu = state.at("adam.t")->To(Device());
+    EXPECT_EQ(*static_cast<const int64_t *>(t_cpu.DataPtr()), 1);
+    EXPECT_FALSE(state.contains("adam.t.p"));
+    p->set_grad(make(0.0f));
+    restored->Step();
+    // p must advance from step 1 to step 2 (not step 1 from stale skipped
+    // history).
+    const double expected =
+        0.9 - 0.1 * (0.9 / 1.9) / (std::sqrt(0.999 / 1.999) + 1e-8);
+    test::ExpectTensorFloatEqual(p, static_cast<float>(expected));
+  }
+  // SGD (empty StateDict) save/load must still succeed.
+  {
+    std::filesystem::remove_all(dir);
+    auto p = make(3.5f);
+    auto model = std::make_shared<NamedParameterModule>();
+    model->AddParameter("p", p);
+    auto sgd = optimizers::SGD::CreateNamed(0.1f)(model->NamedParameters());
+    TrainerState state{.global_step = 5};
+    Checkpoint::Save(dir, *model, sgd.get(), state, nullptr);
+
+    auto p2 = make(0.0f);
+    auto model2 = std::make_shared<NamedParameterModule>();
+    model2->AddParameter("p", p2);
+    auto sgd2 = optimizers::SGD::CreateNamed(0.1f)(model2->NamedParameters());
+    TrainerState loaded{};
+    EXPECT_NO_THROW(
+        Checkpoint::Load(dir, *model2, sgd2.get(), loaded, nullptr));
+    EXPECT_EQ(loaded.global_step, 5);
+    test::ExpectTensorFloatEqual(p2, 3.5f);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(CheckpointSerializationTest,
+       ReviewCheckpointPreservesSharedViewTracking) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      (IsAccelerator() ? "test_ckpt_shared_gpu" : "test_ckpt_shared_cpu");
+  std::filesystem::remove_all(dir);
+  auto make = [&](float value) {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                      DataType::kFLOAT32, GetDevice());
+    t->Fill(value);
+    return t;
+  };
+  auto p = make(2.0f)->RequiresGrad();
+  auto model = std::make_shared<NamedParameterModule>();
+  model->AddParameter("p", p);
+  auto adam = optimizers::Adam::CreateNamed(0.1)(model->NamedParameters());
+  TrainerState state{.global_step = 1};
+  Checkpoint::Save(dir, *model, adam.get(), state, nullptr);
+  EXPECT_FALSE(p->HasExternalWriter());
+  {
+    LayoutGuard guard({true, false, nullptr, true});
+    auto view = p->Slice(0, 0, 2);
+    auto y = view->Mul(view);
+    y->Backward(make(1.0f));
+    test::ExpectTensorFloatEqual(p->grad(), 4.0f);
+  }
+
+  auto p2 = make(0.0f)->RequiresGrad();
+  auto model2 = std::make_shared<NamedParameterModule>();
+  model2->AddParameter("p", p2);
+  auto adam2 = optimizers::Adam::CreateNamed(0.1)(model2->NamedParameters());
+  TrainerState loaded{};
+  Checkpoint::Load(dir, *model2, adam2.get(), loaded, nullptr);
+  EXPECT_FALSE(p2->HasExternalWriter());
+  EXPECT_FALSE(adam2->StateDict().at("adam.m.p")->HasExternalWriter());
+  {
+    LayoutGuard guard({true, false, nullptr, true});
+    auto view = p2->Slice(0, 0, 2);
+    auto y = view->Mul(view);
+    y->Backward(make(1.0f));
+    test::ExpectTensorFloatEqual(p2->grad(), 4.0f);
+  }
+
+  const auto state_path = dir / "single_state.ckpt";
+  Checkpoint::SaveStateDictFile(state_path, {{"p", p}});
+  EXPECT_FALSE(p->HasExternalWriter());
+  const auto loaded_dict = Checkpoint::LoadStateDictFile(state_path);
+  const auto loaded_p = loaded_dict.at("p");
+  EXPECT_FALSE(loaded_p->HasExternalWriter());
+  if (!IsAccelerator()) {
+    LayoutGuard guard({true, false, nullptr, true});
+    loaded_p->RequiresGrad();
+    auto view = loaded_p->Slice(0, 0, 2);
+    auto y = view->Mul(view);
+    y->Backward(make(1.0f));
+    test::ExpectTensorFloatEqual(loaded_p->grad(), 4.0f);
+  }
   std::filesystem::remove_all(dir);
 }
 

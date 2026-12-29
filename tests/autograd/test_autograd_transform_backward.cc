@@ -1,14 +1,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -90,6 +94,75 @@ TEST_P(AutogradTransformBackwardTest, ConcatBackwardValues) {
   ASSERT_EQ(grad_inputs.size(), 2);
   test::ExpectTensorFloatEqual(grad_inputs[0], {0.0f, 1.0f, 3.0f, 4.0f});
   test::ExpectTensorFloatEqual(grad_inputs[1], {2.0f, 5.0f});
+}
+
+namespace {
+template <typename Join>
+void CheckSharedJoin(Device device, const std::vector<float> &values,
+                     const std::vector<float> &dx,
+                     const std::vector<float> &dy) {
+  LayoutGuard guard({true, false, nullptr, true});
+  const float left[] = {1, 2};
+  const float right[] = {3, 4};
+  const float weights[] = {1, 2, 3, 4, 5, 6};
+  const std::vector<int64_t> shape{1, 2};
+  auto x = std::make_shared<Tensor>(left, shape, DataType::kFLOAT32, device)
+               ->RequiresGrad();
+  auto y = std::make_shared<Tensor>(right, shape, DataType::kFLOAT32, device)
+               ->RequiresGrad();
+  {
+    // An exception on the last borrow must release both preceding leases.
+    auto borrowed = y->ReadLayout();
+    EXPECT_THROW(std::make_shared<Join>(-1)->Apply({x, x, y}),
+                 std::logic_error);
+  }
+  auto join = std::make_shared<Join>(-1);
+  auto out = join->Apply({x, y, x}).at(0);
+  test::ExpectTensorFloatEqual(out, values);
+  EXPECT_FALSE(x->HasExternalWriter());
+  EXPECT_FALSE(y->HasExternalWriter());
+  EXPECT_FALSE(out->HasExternalWriter());
+  auto seed = std::make_shared<Tensor>(weights, out->Dims(), DataType::kFLOAT32,
+                                       device);
+  auto grads = join->Backward({seed});
+  ASSERT_EQ(grads.size(), 3);
+  EXPECT_FALSE(seed->HasExternalWriter());
+  for (const auto &grad : grads) EXPECT_FALSE(grad->HasExternalWriter());
+  out->Mul(out)->Backward(seed);
+  ASSERT_TRUE(x->grad());
+  ASSERT_TRUE(y->grad());
+  test::ExpectTensorFloatEqual(x->grad(), dx);
+  test::ExpectTensorFloatEqual(y->grad(), dy);
+  test::ExpectTensorFloatEqual(seed, {1, 2, 3, 4, 5, 6});
+
+  for (auto dtype :
+       {DataType::kFLOAT16, DataType::kBFLOAT16, DataType::kFLOAT64}) {
+    SCOPED_TRACE(static_cast<int>(dtype));
+    auto a = x->Detach()->Cast(dtype)->RequiresGrad();
+    auto b = y->Detach()->Cast(dtype)->RequiresGrad();
+    auto result = std::make_shared<Join>(-1)->Apply({a, b, a}).at(0);
+    EXPECT_EQ(result->Dtype(), dtype);
+    test::ExpectTensorFloatEqual(result->Detach()->Cast(DataType::kFLOAT32),
+                                 values);
+    result->Mul(result)->Backward(seed->Cast(dtype));
+    ASSERT_TRUE(a->grad());
+    ASSERT_TRUE(b->grad());
+    EXPECT_EQ(a->grad()->Dtype(), dtype);
+    EXPECT_EQ(b->grad()->Dtype(), dtype);
+    test::ExpectTensorFloatEqual(a->grad()->Cast(DataType::kFLOAT32), dx);
+    test::ExpectTensorFloatEqual(b->grad()->Cast(DataType::kFLOAT32), dy);
+  }
+}
+}  // namespace
+
+TEST_P(AutogradTransformBackwardTest, ReviewStackTracksRepeatedInputs) {
+  CheckSharedJoin<autograd::Stack>(GetDevice(), {1, 3, 1, 2, 4, 2}, {8, 40},
+                                   {12, 40});
+}
+
+TEST_P(AutogradTransformBackwardTest, ReviewConcatTracksRepeatedInputs) {
+  CheckSharedJoin<autograd::Concat>(GetDevice(), {1, 2, 3, 4, 1, 2}, {12, 32},
+                                    {18, 32});
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradTransformBackwardTest);

@@ -17,8 +17,11 @@ class NoOp : public Function {
  public:
   static constexpr char kType[] = "NoOpFunction";
 
-  explicit NoOp(const std::vector<int64_t> &output_dims)
-      : Function(kType), output_dims_(output_dims) {}
+  explicit NoOp(const std::vector<int64_t> &output_dims,
+                bool allow_copy = false)
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
+        output_dims_(output_dims),
+        allow_copy_(allow_copy) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -29,7 +32,9 @@ class NoOp : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  friend class Function;
   const std::vector<int64_t> output_dims_;
+  const bool allow_copy_;
   std::vector<int64_t> input_dims_;
 };
 

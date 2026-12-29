@@ -2,7 +2,15 @@
 
 #include "infini_train/src/kernels/common/gemm.h"
 
+namespace infini_train {
+class Tensor;
+namespace kernels::matrix {
+struct Product;
+}
+}  // namespace infini_train
+
 namespace infini_train::kernels::cuda {
+void MatrixMultiply(const matrix::Product &p, Tensor &output);
 
 /**
  * Execute the GEMM described by `p` via the CUDA backend.

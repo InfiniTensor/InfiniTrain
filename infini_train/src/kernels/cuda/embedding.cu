@@ -7,6 +7,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -65,12 +66,15 @@ std::shared_ptr<Tensor> EmbeddingForward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        EmbeddingForwardKernel<<<num_blocks, threads_per_block, 0,
-                                 cuda_stream>>>(
-            static_cast<const int64_t *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()),
-            static_cast<const T *>(weight->DataPtr()), batch_size, max_seqlen,
-            embed_dim, vocab_size);
+        const auto input_read = ReadDense(input.get());
+        const auto weight_read = ReadDense(weight.get());
+        WriteOutput(*output, [&](void *ptr) {
+          EmbeddingForwardKernel<<<num_blocks, threads_per_block, 0,
+                                   cuda_stream>>>(
+              static_cast<const int64_t *>(input_read.data),
+              static_cast<T *>(ptr), static_cast<const T *>(weight_read.data),
+              batch_size, max_seqlen, embed_dim, vocab_size);
+        });
       },
       "CUDA EmbeddingForward");
 
@@ -131,12 +135,15 @@ std::shared_ptr<Tensor> EmbeddingBackward(
       dtype,
       [=]<typename T>() {
         grad_weight->Fill(0.0);
-        EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                  cuda_stream>>>(
-            static_cast<const int64_t *>(input->DataPtr()),
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_weight->DataPtr()), num_tokens, embedding_dim,
-            vocab_size);
+        const auto input_read = ReadDense(input.get());
+        const auto grad_output_read = ReadDense(grad_output.get());
+        WriteOutput(*grad_weight, [&](void *ptr) {
+          EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
+                                    cuda_stream>>>(
+              static_cast<const int64_t *>(input_read.data),
+              static_cast<const T *>(grad_output_read.data),
+              static_cast<T *>(ptr), num_tokens, embedding_dim, vocab_size);
+        });
       },
       "CUDA EmbeddingBackward");
 

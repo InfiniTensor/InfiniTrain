@@ -15,7 +15,9 @@ class Softmax : public Function {
  public:
   static constexpr char kType[] = "SoftmaxFunction";
 
-  explicit Softmax(int64_t dim = -1) : Function(kType), dim_(dim){};
+  explicit Softmax(int64_t dim = -1)
+      : Function(kType, StrideSupport::kDenseOnly, AutocastGrad::kFloat32),
+        dim_(dim){};
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

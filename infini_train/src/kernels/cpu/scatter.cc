@@ -14,6 +14,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> ScatterForward(
@@ -39,21 +41,27 @@ std::shared_ptr<Tensor> ScatterForward(
 
   auto output = std::make_shared<Tensor>(output_dims, values->Dtype(),
                                          values->GetDevice());
-  std::memset(output->DataPtr(), 0, output->SizeInBytes());
 
   const size_t elem_size = kDataTypeToSize.at(values->Dtype());
-  const auto *src = static_cast<const std::byte *>(values->DataPtr());
-  auto *dst = static_cast<std::byte *>(output->DataPtr());
-  const auto *idx = static_cast<const int64_t *>(indices->DataPtr());
-  for (int64_t row = 0; row < rows; ++row) {
-    for (int64_t selected = 0; selected < topk; ++selected) {
-      const int64_t expert_idx = idx[row * topk + selected];
-      CHECK_GE(expert_idx, 0);
-      CHECK_LT(expert_idx, num_experts);
-      std::memcpy(dst + (row * num_experts + expert_idx) * elem_size,
-                  src + (row * topk + selected) * elem_size, elem_size);
+  const auto values_read = ReadDense(values.get());
+  const auto indices_read = ReadDense(indices.get());
+  WriteOutput(*output, [&](void *ptr) {
+    if (output->SizeInBytes() > 0) {
+      std::memset(ptr, 0, output->SizeInBytes());
     }
-  }
+    const auto *src = static_cast<const std::byte *>(values_read.data);
+    auto *dst = static_cast<std::byte *>(ptr);
+    const auto *idx = static_cast<const int64_t *>(indices_read.data);
+    for (int64_t row = 0; row < rows; ++row) {
+      for (int64_t selected = 0; selected < topk; ++selected) {
+        const int64_t expert_idx = idx[row * topk + selected];
+        CHECK_GE(expert_idx, 0);
+        CHECK_LT(expert_idx, num_experts);
+        std::memcpy(dst + (row * num_experts + expert_idx) * elem_size,
+                    src + (row * topk + selected) * elem_size, elem_size);
+      }
+    }
+  });
 
   return output;
 }
@@ -74,19 +82,23 @@ std::shared_ptr<Tensor> ScatterBackward(
   auto grad_values = std::make_shared<Tensor>(
       indices->Dims(), grad_output->Dtype(), grad_output->GetDevice());
   const size_t elem_size = kDataTypeToSize.at(grad_output->Dtype());
-  const auto *src = static_cast<const std::byte *>(grad_output->DataPtr());
-  auto *dst = static_cast<std::byte *>(grad_values->DataPtr());
-  const auto *idx = static_cast<const int64_t *>(indices->DataPtr());
-  for (int64_t row = 0; row < rows; ++row) {
-    for (int64_t selected = 0; selected < topk; ++selected) {
-      const int64_t expert_idx = idx[row * topk + selected];
-      CHECK_GE(expert_idx, 0);
-      CHECK_LT(expert_idx, num_experts);
-      std::memcpy(dst + (row * topk + selected) * elem_size,
-                  src + (row * num_experts + expert_idx) * elem_size,
-                  elem_size);
+  const auto grad_output_read = ReadDense(grad_output.get());
+  const auto indices_read = ReadDense(indices.get());
+  WriteOutput(*grad_values, [&](void *ptr) {
+    const auto *src = static_cast<const std::byte *>(grad_output_read.data);
+    auto *dst = static_cast<std::byte *>(ptr);
+    const auto *idx = static_cast<const int64_t *>(indices_read.data);
+    for (int64_t row = 0; row < rows; ++row) {
+      for (int64_t selected = 0; selected < topk; ++selected) {
+        const int64_t expert_idx = idx[row * topk + selected];
+        CHECK_GE(expert_idx, 0);
+        CHECK_LT(expert_idx, num_experts);
+        std::memcpy(dst + (row * topk + selected) * elem_size,
+                    src + (row * num_experts + expert_idx) * elem_size,
+                    elem_size);
+      }
     }
-  }
+  });
 
   return grad_values;
 }

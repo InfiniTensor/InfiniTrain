@@ -14,6 +14,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -108,19 +109,23 @@ std::shared_ptr<Tensor> CrossEntropyForward(
       DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
       {target->Dtype(), input->Dtype()},
       [=]<typename Ttarget, typename Tinput>() {
-        const Ttarget *target_ptr =
-            static_cast<const Ttarget *>(target->DataPtr());
-        const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
-        Tinput *batched_loss_ptr =
-            static_cast<Tinput *>(batched_output->DataPtr());
-        // FIXME(dcj): Replace the host FP64 accumulation below with a GPU FP32
-        // hierarchical reduction to remove the D2H/H2D transfers and host
-        // synchronization.
-        CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
+        const auto target_read = ReadDense(target.get());
+        const auto input_read = ReadDense(input.get());
+        WriteOutput(*batched_output, [&](void *ptr) {
+          const Ttarget *target_ptr =
+              static_cast<const Ttarget *>(target_read.data);
+          const Tinput *input_ptr =
+              static_cast<const Tinput *>(input_read.data);
+          Tinput *batched_loss_ptr = static_cast<Tinput *>(ptr);
+          // FIXME(dcj): Replace the host FP64 accumulation below with a GPU
+          // FP32 hierarchical reduction to remove the D2H/H2D transfers and
+          // host synchronization.
+          CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
+        });
 
-        auto loss_cpu = batched_output->To(Device());
+        const auto loss_cpu = batched_output->To(Device());
         auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
                                              input->Dtype(), Device());
         auto loss_cpu_typed_ptr =
@@ -132,7 +137,9 @@ std::shared_ptr<Tensor> CrossEntropyForward(
             });
         const float loss_mean =
             static_cast<float>(loss_sum / static_cast<double>(bs));
-        static_cast<Tinput *>(loss->DataPtr())[0] = loss_mean;
+        WriteOutput(*loss, [&](void *ptr) {
+          static_cast<Tinput *>(ptr)[0] = loss_mean;
+        });
 
         return std::make_shared<Tensor>(loss->To(input->GetDevice()));
       },
@@ -239,18 +246,23 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
       [=]<typename Ttarget, typename Tinput>() {
         // One sample block writes all of its num_classes gradient elements; no
         // Fill is needed.
-        const Tinput *output_grad_ptr =
-            static_cast<const Tinput *>(grad_output->DataPtr());
-        const Ttarget *target_ptr =
-            static_cast<const Ttarget *>(target->DataPtr());
-        const Tinput *input_ptr =
-            static_cast<const Tinput *>(input_casted->DataPtr());
-        Tinput *input_grad_ptr = static_cast<Tinput *>(grad_input->DataPtr());
+        const auto grad_output_read = ReadDense(grad_output.get());
+        const auto target_read = ReadDense(target.get());
+        const auto input_casted_read = ReadDense(input_casted.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          const Tinput *output_grad_ptr =
+              static_cast<const Tinput *>(grad_output_read.data);
+          const Ttarget *target_ptr =
+              static_cast<const Ttarget *>(target_read.data);
+          const Tinput *input_ptr =
+              static_cast<const Tinput *>(input_casted_read.data);
+          Tinput *input_grad_ptr = static_cast<Tinput *>(ptr);
 
-        CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
-                num_classes);
+          CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
+                  num_classes);
+        });
       },
       "CUDA CrossEntropyBackward");
 

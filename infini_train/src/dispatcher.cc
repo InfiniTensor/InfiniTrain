@@ -1,5 +1,7 @@
 #include "infini_train/include/dispatcher.h"
 
+#include <stddef.h>
+
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
 #endif
@@ -11,18 +13,26 @@ Dispatcher &Dispatcher::Instance() {
   return instance;
 }
 
-bool Dispatcher::HasKernel(const KeyT &key) const {
-  return key_to_kernel_map_.contains(key);
+const KernelFunction *Dispatcher::FindKernel(KeyView key) const {
+  const auto index = static_cast<size_t>(key.first);
+  if (index >= key_to_kernel_map_.size()) return nullptr;
+  const auto &kernels = key_to_kernel_map_[index];
+  const auto it = kernels.find(key.second);
+  return it == kernels.end() ? nullptr : &it->second;
 }
 
-const KernelFunction &Dispatcher::GetKernel(KeyT key) const {
-  CHECK(key_to_kernel_map_.contains(key))
-      << "Kernel not found: " << key.second
-      << " on device: " << static_cast<int>(key.first);
+bool Dispatcher::HasKernel(KeyView key) const {
+  return FindKernel(key) != nullptr;
+}
+
+const KernelFunction &Dispatcher::GetKernel(KeyView key) const {
+  const auto *kernel = FindKernel(key);
+  CHECK(kernel) << "Kernel not found: " << key.second
+                << " on device: " << static_cast<int>(key.first);
 #ifdef PROFILE_MODE
-  SetProfileContext(key.second, key.first);
+  SetProfileContext(std::string(key.second), key.first);
 #endif
-  return key_to_kernel_map_.at(key);
+  return *kernel;
 }
 
 }  // namespace infini_train

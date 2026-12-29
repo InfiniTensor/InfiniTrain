@@ -23,8 +23,10 @@ class EmptyExpertOutput : public autograd::Function {
  public:
   static constexpr char kType[] = "EmptyExpertOutputFunction";
 
+  // Neither direction reads any values, including the local probability slice.
   explicit EmptyExpertOutput(DataType output_dtype)
-      : autograd::Function(kType), output_dtype_(output_dtype) {}
+      : autograd::Function(kType, StrideSupport::kSharedViews),
+        output_dtype_(output_dtype) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
@@ -88,7 +90,10 @@ MoEAllGatherTokenDispatcher::DispatchPreprocess(
     const std::shared_ptr<Tensor> &probs) {
   hidden_shape_ = tokens->Dims();
   routing_map_ = routing_map;
-  return {tokens->View({routing_map->Dims()[0], hidden_shape_.back()}), probs};
+  // AllGather and the local Gather after dispatch both consume dense inputs.
+  return {tokens->Contiguous()->View(
+              {routing_map->Dims()[0], hidden_shape_.back()}),
+          probs->Contiguous()};
 }
 
 std::vector<std::shared_ptr<Tensor>> MoEAllGatherTokenDispatcher::TokenDispatch(
@@ -104,8 +109,9 @@ std::vector<std::shared_ptr<Tensor>> MoEAllGatherTokenDispatcher::TokenDispatch(
       std::make_shared<Tensor>(routing_map_->To(DataType::kUINT8));
   {
     autograd::NoGradGuard no_grad;
-    routing_map_ =
-        parallel::function::AllGather(routing_map_uint8, process_group_);
+    // To(UINT8) preserves the strides of an already byte-typed map.
+    routing_map_ = parallel::function::AllGather(
+        routing_map_uint8->Contiguous(), process_group_);
   }
 
   auto global_probs = parallel::function::AllGather(probs, process_group_);

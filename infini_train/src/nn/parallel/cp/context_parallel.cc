@@ -181,15 +181,21 @@ std::shared_ptr<Tensor> AttnForwardFuncWithCP(
     const std::shared_ptr<Tensor> &q, const std::shared_ptr<Tensor> &k,
     const std::shared_ptr<Tensor> &v, const std::shared_ptr<Tensor> &mask) {
   CHECK_GT(global::GetContextParallelSize(), 1);
+  // Attention projections may now be transposed views. CP autograd
+  // functions and the underlying collectives require dense inputs.
+  const auto query = q->Contiguous();
+  const auto key = k->Contiguous();
+  const auto value = v->Contiguous();
+  const auto dense_mask = mask ? mask->Contiguous() : nullptr;
   switch (global::GetContextParallelCommType()) {
     case global::ContextParallelCommType::kP2P:
-      return AttnFuncWithCPAndKVP2P(q, k, v, mask);
+      return AttnFuncWithCPAndKVP2P(query, key, value, dense_mask);
     case global::ContextParallelCommType::kA2A:
-      return AttnFuncWithCPAndQKVOA2A(q, k, v, mask);
+      return AttnFuncWithCPAndQKVOA2A(query, key, value, dense_mask);
     case global::ContextParallelCommType::kAllGather:
-      return AttnFuncWithCPAndKVAllGather(q, k, v, mask);
+      return AttnFuncWithCPAndKVAllGather(query, key, value, dense_mask);
     case global::ContextParallelCommType::kA2AP2P:
-      return AttnFuncWithCPAndQKVOA2AKVP2P(q, k, v, mask);
+      return AttnFuncWithCPAndQKVOA2AKVP2P(query, key, value, dense_mask);
   }
   LOG(FATAL) << "AttnForwardFuncWithCP: unreachable communication type";
 }

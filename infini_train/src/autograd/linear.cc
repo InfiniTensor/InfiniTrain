@@ -9,14 +9,20 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using Shape = std::vector<int64_t>;
+}  // namespace
+
 namespace linear {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
                                 bool transpose,
                                 const std::shared_ptr<Tensor> &bias) {
-  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {input->GetDevice().type(), "LinearForward"}, input, weight, transpose,
-      bias);
+  return Dispatcher::Instance()
+      .GetKernel({input->GetDevice().type(), "LinearForward"})
+      .Call<Ptr, const Ptr &, const Ptr &, bool, const Ptr &>(input, weight,
+                                                              transpose, bias);
 }
 
 std::shared_ptr<Tensor> BackwardInput(
@@ -24,25 +30,28 @@ std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features,
     const std::vector<int64_t> &input_dims) {
-  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {grad_output->GetDevice().type(), "LinearBackwardInput"}, weight,
-      grad_output, transpose, in_features, out_features, input_dims);
+  return Dispatcher::Instance()
+      .GetKernel({grad_output->GetDevice().type(), "LinearBackwardInput"})
+      .Call<Ptr, const Ptr &, const Ptr &, bool, int64_t, int64_t,
+            const Shape &>(weight, grad_output, transpose, in_features,
+                           out_features, input_dims);
 }
 
 std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features) {
-  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {grad_output->GetDevice().type(), "LinearBackwardWeight"}, input,
-      grad_output, transpose, in_features, out_features);
+  return Dispatcher::Instance()
+      .GetKernel({grad_output->GetDevice().type(), "LinearBackwardWeight"})
+      .Call<Ptr, const Ptr &, const Ptr &, bool, int64_t, int64_t>(
+          input, grad_output, transpose, in_features, out_features);
 }
 
 std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
                                      int64_t out_features) {
-  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {grad_output->GetDevice().type(), "LinearBackwardBias"}, grad_output,
-      out_features);
+  return Dispatcher::Instance()
+      .GetKernel({grad_output->GetDevice().type(), "LinearBackwardBias"})
+      .Call<Ptr, const Ptr &, int64_t>(grad_output, out_features);
 }
 }  // namespace linear
 

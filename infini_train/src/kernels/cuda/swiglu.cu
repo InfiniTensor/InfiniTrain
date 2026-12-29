@@ -10,6 +10,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -77,21 +78,24 @@ std::shared_ptr<Tensor> SwiGLUForward(const std::shared_ptr<Tensor> &input) {
   const dim3 grid(
       std::min(CEIL_DIV(num_elements, block.x), static_cast<size_t>(65535)));
 
-  switch (input->Dtype()) {
-    case DataType::kFLOAT32:
-      SwiGLUForwardKernel<<<grid, block, 0, stream>>>(
-          static_cast<float *>(output->DataPtr()),
-          static_cast<const float *>(input->DataPtr()), hidden, num_elements);
-      break;
-    case DataType::kBFLOAT16:
-      SwiGLUForwardKernel<<<grid, block, 0, stream>>>(
-          static_cast<nv_bfloat16 *>(output->DataPtr()),
-          static_cast<const nv_bfloat16 *>(input->DataPtr()), hidden,
-          num_elements);
-      break;
-    default:
-      LOG_LOC(FATAL, "CUDA SwiGLUForward: unsupported data type");
-  }
+  const auto input_read = ReadDense(input.get());
+  WriteOutput(*output, [&](void *ptr) {
+    switch (input->Dtype()) {
+      case DataType::kFLOAT32:
+        SwiGLUForwardKernel<<<grid, block, 0, stream>>>(
+            static_cast<float *>(ptr),
+            static_cast<const float *>(input_read.data), hidden, num_elements);
+        break;
+      case DataType::kBFLOAT16:
+        SwiGLUForwardKernel<<<grid, block, 0, stream>>>(
+            static_cast<nv_bfloat16 *>(ptr),
+            static_cast<const nv_bfloat16 *>(input_read.data), hidden,
+            num_elements);
+        break;
+      default:
+        LOG_LOC(FATAL, "CUDA SwiGLUForward: unsupported data type");
+    }
+  });
   return output;
 }
 
@@ -119,37 +123,41 @@ std::shared_ptr<Tensor> SwiGLUBackward(
   const dim3 grid(
       std::min(CEIL_DIV(num_elements, block.x), static_cast<size_t>(65535)));
 
-  if (input->Dtype() == DataType::kFLOAT32 &&
-      grad_output->Dtype() == DataType::kFLOAT32) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
-        static_cast<float *>(grad_input->DataPtr()),
-        static_cast<const float *>(input->DataPtr()),
-        static_cast<const float *>(grad_output->DataPtr()), hidden,
-        num_elements);
-  } else if (input->Dtype() == DataType::kBFLOAT16 &&
-             grad_output->Dtype() == DataType::kBFLOAT16) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
-        static_cast<nv_bfloat16 *>(grad_input->DataPtr()),
-        static_cast<const nv_bfloat16 *>(input->DataPtr()),
-        static_cast<const nv_bfloat16 *>(grad_output->DataPtr()), hidden,
-        num_elements);
-  } else if (input->Dtype() == DataType::kBFLOAT16 &&
-             grad_output->Dtype() == DataType::kFLOAT32) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
-        static_cast<float *>(grad_input->DataPtr()),
-        static_cast<const nv_bfloat16 *>(input->DataPtr()),
-        static_cast<const float *>(grad_output->DataPtr()), hidden,
-        num_elements);
-  } else if (input->Dtype() == DataType::kFLOAT32 &&
-             grad_output->Dtype() == DataType::kBFLOAT16) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
-        static_cast<float *>(grad_input->DataPtr()),
-        static_cast<const float *>(input->DataPtr()),
-        static_cast<const nv_bfloat16 *>(grad_output->DataPtr()), hidden,
-        num_elements);
-  } else {
-    LOG_LOC(FATAL, "CUDA SwiGLUBackward: unsupported data type combination");
-  }
+  const auto input_read = ReadDense(input.get());
+  const auto grad_output_read = ReadDense(grad_output.get());
+  WriteOutput(*grad_input, [&](void *ptr) {
+    if (input->Dtype() == DataType::kFLOAT32 &&
+        grad_output->Dtype() == DataType::kFLOAT32) {
+      SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
+          static_cast<float *>(ptr),
+          static_cast<const float *>(input_read.data),
+          static_cast<const float *>(grad_output_read.data), hidden,
+          num_elements);
+    } else if (input->Dtype() == DataType::kBFLOAT16 &&
+               grad_output->Dtype() == DataType::kBFLOAT16) {
+      SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
+          static_cast<nv_bfloat16 *>(ptr),
+          static_cast<const nv_bfloat16 *>(input_read.data),
+          static_cast<const nv_bfloat16 *>(grad_output_read.data), hidden,
+          num_elements);
+    } else if (input->Dtype() == DataType::kBFLOAT16 &&
+               grad_output->Dtype() == DataType::kFLOAT32) {
+      SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
+          static_cast<float *>(ptr),
+          static_cast<const nv_bfloat16 *>(input_read.data),
+          static_cast<const float *>(grad_output_read.data), hidden,
+          num_elements);
+    } else if (input->Dtype() == DataType::kFLOAT32 &&
+               grad_output->Dtype() == DataType::kBFLOAT16) {
+      SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
+          static_cast<float *>(ptr),
+          static_cast<const float *>(input_read.data),
+          static_cast<const nv_bfloat16 *>(grad_output_read.data), hidden,
+          num_elements);
+    } else {
+      LOG_LOC(FATAL, "CUDA SwiGLUBackward: unsupported data type combination");
+    }
+  });
   return grad_input;
 }
 }  // namespace infini_train::kernels::cuda

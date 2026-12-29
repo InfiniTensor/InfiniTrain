@@ -11,6 +11,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 
@@ -90,10 +91,12 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
 
   const auto &shape = x->Dims();
   const int64_t B = shape[0], H = shape[1], T = shape[2], D = shape[3];
-  return x->View({B, H, 1, T, D})
-      ->RepeatInterleave(n_rep, 2)
-      ->Contiguous()
-      ->View({B, H * n_rep, T, D});
+  auto heads = x->View({B, H, 1, T, D});
+  // The singleton repeat axis can broadcast even when K/V are transposed.
+  if (CurrentLayoutOptions().shared_views)
+    return heads->ExpandAsRepeat(2, n_rep)->Reshape({B, H * n_rep, T, D});
+  return heads->RepeatInterleave(n_rep, 2)->Contiguous()->View(
+      {B, H * n_rep, T, D});
 }
 
 std::shared_ptr<Tensor> ScaledDotProductAttention(

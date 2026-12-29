@@ -1,7 +1,26 @@
 #pragma once
 
+#include <stddef.h>
+
+#include <cstdint>
+
 #include "infini_train/include/core/ccl/ccl.h"
-#include "infini_train/include/nn/parallel/reduce_op_type.h"
+#include "infini_train/include/device.h"
+
+namespace infini_train {
+enum class DataType : int8_t;
+}  // namespace infini_train
+
+namespace infini_train::core {
+class CclComm;
+class CclUniqueId;
+class Stream;
+enum class CclStatus : int32_t;
+}  // namespace infini_train::core
+
+namespace infini_train::nn::parallel::comm {
+enum class ReduceOpType : int8_t;
+}  // namespace infini_train::nn::parallel::comm
 
 namespace infini_train::core::cuda {
 

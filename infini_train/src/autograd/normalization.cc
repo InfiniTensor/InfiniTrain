@@ -9,6 +9,10 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using Triple = std::tuple<Ptr, Ptr, Ptr>;
+}  // namespace
 
 std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -20,9 +24,9 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
   auto device = input->GetDevice().type();
   auto [output, mean, rstd] =
       Dispatcher::Instance()
-          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                           std::shared_ptr<Tensor>>>(
-              {device, "LayerNormForward"}, input, weight, bias, eps_);
+          .GetKernel({device, "LayerNormForward"})
+          .Call<Triple, const Ptr &, const Ptr &, const Ptr &, float>(
+              input, weight, bias, eps_);
   return {output, mean, rstd};
 }
 
@@ -54,10 +58,10 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Backward(
   auto device = input->GetDevice().type();
   auto [grad_input, grad_weight, grad_bias] =
       Dispatcher::Instance()
-          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                           std::shared_ptr<Tensor>>>(
-              {device, "LayerNormBackward"}, input, weight, bias, mean, rstd,
-              grad_output);
+          .GetKernel({device, "LayerNormBackward"})
+          .Call<Triple, const Ptr &, const Ptr &, const Ptr &, const Ptr &,
+                const Ptr &, const Ptr &>(input, weight, bias, mean, rstd,
+                                          grad_output);
   return {grad_input, grad_weight, grad_bias};
 }
 }  // namespace infini_train::autograd

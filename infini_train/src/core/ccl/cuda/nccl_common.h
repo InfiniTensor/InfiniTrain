@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stddef.h>
+
 #include <nccl.h>
 
 #include "infini_train/include/core/ccl/ccl_common.h"

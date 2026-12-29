@@ -10,6 +10,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
                                      const std::vector<int64_t> &starts,
@@ -47,29 +49,33 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   std::vector<int64_t> dst_index(new_dims.size(), 0);
   std::vector<int64_t> src_index(dims.size(), 0);
 
-  std::function<void(int)> recurse = [&](int d) {
-    if (d == dims.size()) {
-      int64_t src_offset = 0;
-      int64_t dst_offset = 0;
-      for (int i = dims.size() - 1; i >= 0; --i) {
-        src_offset += src_index[i] * src_strides[i];
-        dst_offset += dst_index[i] * dst_strides[i];
+  const auto input_read = ReadDense(input.get());
+  WriteOutput(*new_tensor, [&](void *ptr) {
+    const auto *src_ptr = static_cast<const float *>(input_read.data);
+    auto *dst_ptr = static_cast<float *>(ptr);
+    std::function<void(int)> recurse = [&](int d) {
+      if (d == dims.size()) {
+        int64_t src_offset = 0;
+        int64_t dst_offset = 0;
+        for (int i = dims.size() - 1; i >= 0; --i) {
+          src_offset += src_index[i] * src_strides[i];
+          dst_offset += dst_index[i] * dst_strides[i];
+        }
+        dst_ptr[dst_offset] = src_ptr[src_offset];
+        return;
       }
-      static_cast<float *>(new_tensor->DataPtr())[dst_offset] =
-          static_cast<const float *>(input->DataPtr())[src_offset];
-      return;
-    }
 
-    // fill in the src_index and dst_index
-    int64_t out_i = 0;
-    for (int64_t i = starts[d]; i < ends[d]; i += steps[d]) {
-      src_index[d] = i;
-      dst_index[d] = out_i++;
-      recurse(d + 1);
-    }
-  };
+      // fill in the src_index and dst_index
+      int64_t out_i = 0;
+      for (int64_t i = starts[d]; i < ends[d]; i += steps[d]) {
+        src_index[d] = i;
+        dst_index[d] = out_i++;
+        recurse(d + 1);
+      }
+    };
 
-  recurse(0);
+    recurse(0);
+  });
   return new_tensor;
 }
 
@@ -110,29 +116,33 @@ std::shared_ptr<Tensor> SliceBackward(
   std::vector<int64_t> dst_index(new_dims.size(), 0);
   std::vector<int64_t> src_index(dims.size(), 0);
 
-  std::function<void(int)> recurse = [&](int d) {
-    if (d == dims.size()) {
-      int64_t src_offset = 0;
-      int64_t dst_offset = 0;
-      for (int i = dims.size() - 1; i >= 0; --i) {
-        src_offset += src_index[i] * src_strides[i];
-        dst_offset += dst_index[i] * dst_strides[i];
+  const auto grad_output_read = ReadDense(grad_output.get());
+  WriteOutput(*new_tensor, [&](void *ptr) {
+    const auto *src_ptr = static_cast<const float *>(grad_output_read.data);
+    auto *dst_ptr = static_cast<float *>(ptr);
+    std::function<void(int)> recurse = [&](int d) {
+      if (d == dims.size()) {
+        int64_t src_offset = 0;
+        int64_t dst_offset = 0;
+        for (int i = dims.size() - 1; i >= 0; --i) {
+          src_offset += src_index[i] * src_strides[i];
+          dst_offset += dst_index[i] * dst_strides[i];
+        }
+        dst_ptr[src_offset] = src_ptr[dst_offset];
+        return;
       }
-      static_cast<float *>(new_tensor->DataPtr())[src_offset] =
-          static_cast<const float *>(grad_output->DataPtr())[dst_offset];
-      return;
-    }
 
-    // fill in the src_index and dst_index
-    int64_t out_i = 0;
-    for (int64_t i = starts[d]; i < ends[d]; i += steps[d]) {
-      src_index[d] = i;
-      dst_index[d] = out_i++;
-      recurse(d + 1);
-    }
-  };
+      // fill in the src_index and dst_index
+      int64_t out_i = 0;
+      for (int64_t i = starts[d]; i < ends[d]; i += steps[d]) {
+        src_index[d] = i;
+        dst_index[d] = out_i++;
+        recurse(d + 1);
+      }
+    };
 
-  recurse(0);
+    recurse(0);
+  });
   return new_tensor;
 }
 }  // namespace infini_train::kernels::cpu

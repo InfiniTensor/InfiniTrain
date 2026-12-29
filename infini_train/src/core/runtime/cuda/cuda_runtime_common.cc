@@ -1,5 +1,13 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
+#include <cstdint>
+#include <ostream>
+
+#include <cublas_v2.h>
+#include <cuda_runtime_api.h>
+
+#include "glog/logging.h"
+
 #include "infini_train/include/common/cuda/common_cuda.h"
 
 namespace infini_train::core::cuda {

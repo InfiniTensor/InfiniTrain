@@ -10,6 +10,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -102,28 +103,35 @@ std::shared_ptr<Tensor> VocabParallelCrossEntropyBackward(
   core::cuda::DispatchCudaFunc<DataTypeList<DataType::kUINT8, DataType::kINT64>,
                                DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
       {masked_target->Dtype(), softmax_local->Dtype()},
-      [=]<typename Tindex, typename Tinput>() {
+      [&]<typename Tindex, typename Tinput>() {
         using Tmask = Tinput;
 
-        const Tinput *softmax_ptr =
-            static_cast<const Tinput *>(softmax_local->DataPtr());
-        const Tmask *tmask_ptr =
-            static_cast<const Tmask *>(target_mask->DataPtr());
-        const Tmask *vml_ptr =
-            static_cast<const Tmask *>(valid_mask_local->DataPtr());
-        const Tindex *mtarget_ptr =
-            static_cast<const Tindex *>(masked_target->DataPtr());
-        const Tinput *grad_output_ptr =
-            static_cast<const Tinput *>(grad_output->DataPtr());
-        Tinput *grad_input_ptr = static_cast<Tinput *>(grad_input->DataPtr());
+        const auto softmax_read = ReadDense(softmax_local.get());
+        const auto target_mask_read = ReadDense(target_mask.get());
+        const auto valid_mask_read = ReadDense(valid_mask_local.get());
+        const auto masked_target_read = ReadDense(masked_target.get());
+        const auto grad_output_read = ReadDense(grad_output.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          const Tinput *softmax_ptr =
+              static_cast<const Tinput *>(softmax_read.data);
+          const Tmask *tmask_ptr =
+              static_cast<const Tmask *>(target_mask_read.data);
+          const Tmask *vml_ptr =
+              static_cast<const Tmask *>(valid_mask_read.data);
+          const Tindex *mtarget_ptr =
+              static_cast<const Tindex *>(masked_target_read.data);
+          const Tinput *grad_output_ptr =
+              static_cast<const Tinput *>(grad_output_read.data);
+          Tinput *grad_input_ptr = static_cast<Tinput *>(ptr);
 
-        VocabParallelCrossEntropyBackwardKernel<threads_per_block, Tinput,
-                                                Tmask, Tindex>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                softmax_ptr, grad_input_ptr, mtarget_ptr, tmask_ptr, vml_ptr,
-                grad_output_ptr, static_cast<int>(rows),
-                static_cast<int>(vocab_size_local), dloss_is_scalar,
-                one_minus_label_smoothing, smoothing_term);
+          VocabParallelCrossEntropyBackwardKernel<threads_per_block, Tinput,
+                                                  Tmask, Tindex>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  softmax_ptr, grad_input_ptr, mtarget_ptr, tmask_ptr, vml_ptr,
+                  grad_output_ptr, static_cast<int>(rows),
+                  static_cast<int>(vocab_size_local), dloss_is_scalar,
+                  one_minus_label_smoothing, smoothing_term);
+        });
       },
       "CUDA VocabParallelCrossEntropyBackward");
 
@@ -138,4 +146,4 @@ std::shared_ptr<Tensor> VocabParallelCrossEntropyBackward(
 REGISTER_CUDA_VOCAB_PARALLEL_CROSS_ENTROPY_KERNEL(
     VocabParallelCrossEntropyBackward)
 
-#undef REGISTER_CUDA_CROSS_ENTROPY_KERNEL
+#undef REGISTER_CUDA_VOCAB_PARALLEL_CROSS_ENTROPY_KERNEL

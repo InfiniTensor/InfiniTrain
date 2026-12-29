@@ -1,8 +1,12 @@
+#include <stddef.h>
 #include <stdint.h>
 
+#include <initializer_list>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -13,6 +17,8 @@
 
 #include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -23,6 +29,9 @@
 #include "infini_train/include/nn/modules/transformer/transformer.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
+#include "infini_train/include/nn/parallel/pp/pipeline_schedule.h"
+#include "infini_train/include/nn/parallel/pp/pipeline_stage.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/shard_spec.h"
 #include "infini_train/include/tensor.h"
 
@@ -179,6 +188,196 @@ TEST_P(TransformerModuleTest, GPT2TransformerLayer) {
                                         DataType::kFLOAT32, GetDevice());
   auto output = (*layer)({input});
   EXPECT_EQ(output[0]->Dims(), input->Dims());
+}
+
+TEST_P(TransformerModuleTest, SharedRecomputeMatchesDirectLayerGradients) {
+  LayoutGuard guard({true, false, nullptr, true});
+  nn::TransformerConfig config;
+  config.block_size = 4;
+  config.n_layer = 2;
+  config.n_head = 2;
+  config.n_kv_head = 2;
+  config.n_embd = 8;
+  const std::vector<int64_t> shape{2, 3, config.n_embd};
+  std::vector<float> data;
+  for (int i = 0; i < 2 * 3 * config.n_embd; ++i)
+    data.push_back((i % 13 - 6) / 16.f);
+  auto make = [&]() {
+    return std::make_shared<Tensor>(data.data(), shape, DataType::kFLOAT32,
+                                    GetDevice());
+  };
+  auto check = [](const std::shared_ptr<Tensor> &actual,
+                  const std::shared_ptr<Tensor> &expected) {
+    ASSERT_TRUE(expected);
+    ASSERT_TRUE(actual);
+    ASSERT_EQ(actual->Dims(), expected->Dims());
+    const auto cpu = expected->Detach()->Contiguous()->To(Device());
+    const auto *values = static_cast<const float *>(cpu.DataPtr());
+    test::ExpectTensorNear(
+        actual, std::vector<float>(values, values + cpu.NumElements()), 1e-5f);
+  };
+
+  for (bool rope : {false, true}) {
+    SCOPED_TRACE(rope);
+    if (rope) {
+      config.position_embedding_type = nn::PositionEmbeddingType::kRoPE;
+      config.norm_type = nn::NormType::kRMSNorm;
+      config.add_bias_linear = false;
+    }
+    auto direct = std::make_shared<nn::TransformerChunk>(config, 0, 2);
+    auto replay_config = config;
+    replay_config.recompute_granularity =
+        nn::ActivationRecomputeGranularity::kFull;
+    replay_config.recompute_method =
+        rope ? nn::ActivationRecomputeMethod::kBlock
+             : nn::ActivationRecomputeMethod::kUniform;
+    replay_config.recompute_num_layers = rope ? 1 : 2;
+    auto replay = std::make_shared<nn::TransformerChunk>(replay_config, 0, 2);
+    replay->LoadStateDict(direct->StateDict());
+    direct->To(GetDevice());
+    replay->To(GetDevice());
+
+    // Frozen activations still feed trainable layers. RoPE also passes a null
+    // start position between the frequency and mask inputs.
+    auto x = make();
+    auto y = make();
+    if (!rope) {
+      x->RequiresGrad();
+      y->RequiresGrad();
+    }
+    auto expected = (*direct)({x})[0];
+    auto actual = (*replay)({y})[0];
+    check(actual, expected);
+    expected->Backward(make());
+    actual->Backward(make());
+    if (rope) {
+      EXPECT_FALSE(y->grad());
+    } else {
+      check(y->grad(), x->grad());
+    }
+    const auto params = direct->Parameters();
+    const auto recomputed = replay->Parameters();
+    ASSERT_EQ(recomputed.size(), params.size());
+    for (size_t i = 0; i < params.size(); ++i) {
+      SCOPED_TRACE(i);
+      check(recomputed[i]->grad(), params[i]->grad());
+    }
+  }
+}
+
+TEST_P(TransformerModuleTest, SharedRecomputeRejectsModifiedWeights) {
+  LayoutGuard guard({true, false, nullptr, true});
+  nn::TransformerConfig config;
+  config.block_size = 4;
+  config.n_head = 2;
+  config.n_kv_head = 2;
+  config.n_embd = 8;
+  config.recompute_granularity = nn::ActivationRecomputeGranularity::kFull;
+  auto chunk = std::make_shared<nn::TransformerChunk>(config, 0, 1);
+  chunk->To(GetDevice());
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 3, 8},
+                                    DataType::kFLOAT32, GetDevice());
+  x->Uniform();
+  x->RequiresGrad();
+  auto y = (*chunk)({x})[0];
+  chunk->Parameters().front()->Detach()->Fill(0);
+  EXPECT_THROW(y->Backward(x->Detach()), std::logic_error);
+  EXPECT_FALSE(x->grad());
+  for (const auto &param : chunk->Parameters()) EXPECT_FALSE(param->grad());
+}
+
+TEST_P(TransformerModuleTest, SharedRecomputeRejectsReplacedState) {
+  class Attention : public nn::CausalSelfAttention {
+   public:
+    using CausalSelfAttention::CausalSelfAttention;
+    std::shared_ptr<Tensor> &Mask() { return buffers_.at(kParamBiasName); }
+  };
+  LayoutGuard guard({true, false, nullptr, true});
+  nn::TransformerConfig config;
+  config.block_size = 4;
+  config.n_head = 2;
+  config.n_kv_head = 2;
+  config.n_embd = 8;
+  config.recompute_granularity = nn::ActivationRecomputeGranularity::kFull;
+  for (bool replace_mask : {false, true}) {
+    SCOPED_TRACE(replace_mask);
+    auto chunk = std::make_shared<nn::TransformerChunk>(config, 0, 1);
+    auto layer = chunk->mutable_module(nn::TransformerChunk::kHLayerName)
+                     ->mutable_module("0");
+    auto attention = std::make_shared<Attention>(config);
+    layer->mutable_module(nn::TransformerLayer::kAttnLayerName) = attention;
+    chunk->To(GetDevice());
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 3, 8},
+                                      DataType::kFLOAT32, GetDevice());
+    x->Uniform();
+    x->RequiresGrad();
+    auto y = (*chunk)({x})[0];
+
+    // Replacing the handle leaves the original tensor's version unchanged.
+    auto norm = layer->mutable_module(nn::TransformerLayer::kLn1LayerName);
+    auto &slot =
+        replace_mask
+            ? attention->Mask()
+            : *norm->mutable_parameter(nn::LayerNorm::kParamWeightName);
+    auto original = slot;
+    slot = std::make_shared<Tensor>(original->Dims(), original->Dtype(),
+                                    GetDevice());
+    slot->Fill(replace_mask ? 1.f : 0.f);
+    if (!replace_mask) slot->RequiresGrad();
+    EXPECT_THROW(y->Backward(x->Detach()), std::logic_error);
+    EXPECT_FALSE(x->grad());
+    EXPECT_FALSE(original->grad());
+    for (const auto &param : chunk->Parameters()) EXPECT_FALSE(param->grad());
+  }
+}
+
+TEST_P(TransformerModuleTest, PipelineIntegerMicrobatchesPreserveOrder) {
+  using Batch = std::vector<std::shared_ptr<Tensor>>;
+  class Capture : public nn::parallel::PipelineSchedule {
+   public:
+    using PipelineSchedule::PipelineSchedule;
+    Batch tokens;
+    Batch labels;
+    float StepMicroBatches(const Batch &inputs, const Batch &targets,
+                           const std::shared_ptr<nn::Module> &,
+                           DataType) override {
+      tokens = inputs;
+      labels = targets;
+      return 0;
+    }
+  };
+  LayoutGuard guard({true, false, nullptr, true});
+  auto stage = std::make_shared<nn::parallel::PipelineStage>(
+      0, 1, std::vector<std::vector<int64_t>>{}, GetDevice(),
+      std::vector<std::shared_ptr<nn::Module>>{});
+  Capture schedule(stage, 1, 8);
+  auto optimizer = std::make_shared<optimizers::SGD>(Batch{}, 0.1f);
+  std::vector<int64_t> data(17 * 3);
+  std::iota(data.begin(), data.end(), 100);
+  auto whole = std::make_shared<Tensor>(std::vector<int64_t>{17, 3},
+                                        DataType::kINT64, GetDevice());
+  whole->CopyFromHost(data.data(), whole->SizeInBytes());
+  schedule.Step(whole->Narrow(0, 0, 16), whole->Narrow(0, 1, 16), optimizer,
+                nullptr, DataType::kFLOAT32);
+  ASSERT_EQ(schedule.tokens.size(), 8);
+  ASSERT_EQ(schedule.labels.size(), 8);
+  for (size_t i = 0; i < 8; ++i) {
+    auto check = [&](const std::shared_ptr<Tensor> &part, size_t offset) {
+      ASSERT_TRUE(part);
+      EXPECT_TRUE(part->SharesStorageWith(*whole));
+      EXPECT_EQ(part->StorageOffset(), offset);
+      ASSERT_EQ(part->Dims(), (std::vector<int64_t>{2, 3}));
+      ASSERT_EQ(part->Dtype(), DataType::kINT64);
+      const auto cpu = part->To(Device());
+      const auto *values = static_cast<const int64_t *>(cpu.DataPtr());
+      for (size_t j = 0; j < 6; ++j) EXPECT_EQ(values[j], data[offset + j]);
+    };
+    check(schedule.tokens[i], i * 6);
+    check(schedule.labels[i], i * 6 + 3);
+  }
+  EXPECT_THROW(
+      schedule.Step(whole, whole, optimizer, nullptr, DataType::kFLOAT32),
+      std::invalid_argument);
 }
 
 TEST_P(TransformerModuleTest, GPT2Model) {

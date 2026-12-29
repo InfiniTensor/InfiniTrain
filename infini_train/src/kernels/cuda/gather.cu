@@ -8,6 +8,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/dense_pointers.cuh"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 template <typename T>
@@ -83,15 +85,16 @@ std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input,
   auto in_strides = ComputeStrides(in_dims);
   auto out_strides = ComputeStrides(idx_dims);
   const int64_t total_elements = index->NumElements();
+  if (total_elements == 0) {
+    return out;
+  }
 
   const int64_t gather_dim_size = in_dims[dim];
 
-  int64_t *dev_buf = nullptr;
-  CUDA_CHECK(
-      cudaMallocAsync(&dev_buf, (3 * num_dims) * sizeof(int64_t), stream));
-  int64_t *out_dims_dev = dev_buf + 0 * num_dims;
-  int64_t *in_strides_dev = dev_buf + 1 * num_dims;
-  int64_t *out_strides_dev = dev_buf + 2 * num_dims;
+  AsyncDeviceBuffer<int64_t> dev_buf(static_cast<size_t>(3 * num_dims), stream);
+  int64_t *out_dims_dev = dev_buf.data + 0 * num_dims;
+  int64_t *in_strides_dev = dev_buf.data + 1 * num_dims;
+  int64_t *out_strides_dev = dev_buf.data + 2 * num_dims;
 
   CUDA_CHECK(cudaMemcpyAsync(out_dims_dev, idx_dims.data(),
                              num_dims * sizeof(int64_t), cudaMemcpyHostToDevice,
@@ -108,17 +111,20 @@ std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input,
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
-      [=]<typename T>() {
-        GatherForwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<const int64_t *>(index->DataPtr()),
-            static_cast<T *>(out->DataPtr()), out_dims_dev, in_strides_dev,
-            out_strides_dev, (int)num_dims, (int)dim, gather_dim_size,
-            total_elements);
+      [&]<typename T>() {
+        const auto input_read = ReadDense(input.get());
+        const auto index_read = ReadDense(index.get());
+        WriteOutput(*out, [&](void *ptr) {
+          GatherForwardKernel<T><<<blocks, threads, 0, stream>>>(
+              static_cast<const T *>(input_read.data),
+              static_cast<const int64_t *>(index_read.data),
+              static_cast<T *>(ptr), out_dims_dev, in_strides_dev,
+              out_strides_dev, (int)num_dims, (int)dim, gather_dim_size,
+              total_elements);
+        });
       },
       "CUDA GatherForward");
 
-  CUDA_CHECK(cudaFreeAsync(dev_buf, stream));
   return out;
 }
 
@@ -191,9 +197,11 @@ std::shared_ptr<Tensor> GatherBackward(
   auto out_strides = ComputeStrides(idx_dims);
   const int64_t total_elements = std::accumulate(
       idx_dims.begin(), idx_dims.end(), (int64_t)1, std::multiplies<int64_t>{});
+  if (total_elements == 0) {
+    return grad_input;
+  }
   const int64_t gather_dim_size = in_dims[dim];
 
-  int64_t *dev_buf = nullptr;
   const size_t n_out = idx_dims.size();
   const size_t n_in_strides = in_dims.size();
   const size_t n_out_strides = idx_dims.size();
@@ -205,8 +213,8 @@ std::shared_ptr<Tensor> GatherBackward(
                                ->GetStream(device))
                            ->cuda_stream();
 
-  CUDA_CHECK(cudaMallocAsync(&dev_buf, total_i64 * sizeof(int64_t), stream));
-  int64_t *out_dims_dev = dev_buf;
+  AsyncDeviceBuffer<int64_t> dev_buf(total_i64, stream);
+  int64_t *out_dims_dev = dev_buf.data;
   int64_t *in_strides_dev = out_dims_dev + n_out;
   int64_t *out_strides_dev = in_strides_dev + n_in_strides;
 
@@ -225,17 +233,20 @@ std::shared_ptr<Tensor> GatherBackward(
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
-      [=]<typename T>() {
-        GatherBackwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<const int64_t *>(index->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), out_dims_dev,
-            in_strides_dev, out_strides_dev, (int)num_dims, (int)dim,
-            gather_dim_size, total_elements);
+      [&]<typename T>() {
+        const auto grad_output_read = ReadDense(grad_output.get());
+        const auto index_read = ReadDense(index.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          GatherBackwardKernel<T><<<blocks, threads, 0, stream>>>(
+              static_cast<const T *>(grad_output_read.data),
+              static_cast<const int64_t *>(index_read.data),
+              static_cast<T *>(ptr), out_dims_dev, in_strides_dev,
+              out_strides_dev, (int)num_dims, (int)dim, gather_dim_size,
+              total_elements);
+        });
       },
       "CUDA GatherBackward");
 
-  CUDA_CHECK(cudaFreeAsync(dev_buf, stream));
   return grad_input;
 }
 

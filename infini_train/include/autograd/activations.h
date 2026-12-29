@@ -14,7 +14,7 @@ class Sigmoid : public Function {
  public:
   static constexpr char kType[] = "SigmoidFunction";
 
-  Sigmoid() : Function(kType) {}
+  Sigmoid() : Function(kType, StrideSupport::kSharedViews) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -29,7 +29,8 @@ class SwiGLU : public Function {
  public:
   static constexpr char kType[] = "SwiGLUFunction";
 
-  SwiGLU() : Function(kType) {}
+  SwiGLU()
+      : Function(kType, StrideSupport::kDenseOnly, AutocastGrad::kFloat32) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

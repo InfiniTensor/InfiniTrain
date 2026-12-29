@@ -16,6 +16,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
 namespace {
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
@@ -32,43 +34,34 @@ std::shared_ptr<Tensor> CrossEntropyForward(
 
   auto output =
       std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32);
-  static_cast<float *>(output->DataPtr())[0] = 0.0f;
-  for (int64_t i = 0; i < bs; ++i) {
-    float max_logit = kNegativeInfinity;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      max_logit = std::max(
-          max_logit,
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
+  const auto input_read = ReadDense(input.get(), DataType::kFLOAT32);
+  const auto *logits = static_cast<const float *>(input_read.data);
+  const auto target_read = ReadDense(target.get());
+  WriteOutput(*output, [&](void *ptr) {
+    static_cast<float *>(ptr)[0] = 0.0f;
+    for (int64_t i = 0; i < bs; ++i) {
+      float max_logit = kNegativeInfinity;
+      for (int64_t j = 0; j < num_classes; ++j) {
+        max_logit = std::max(max_logit, logits[i * num_classes + j]);
+      }
+      float sum_exp = 0.0f;
+      for (int64_t j = 0; j < num_classes; ++j) {
+        sum_exp += exp(logits[i * num_classes + j] - max_logit);
+      }
+      int64_t target_idx;
+      if (target->Dtype() == DataType::kUINT8) {
+        target_idx = static_cast<const uint8_t *>(target_read.data)[i];
+      } else if (target->Dtype() == DataType::kINT64) {
+        target_idx = static_cast<const int64_t *>(target_read.data)[i];
+      } else {
+        LOG(FATAL) << "Unsupported target data type: "
+                   << static_cast<int>(target->Dtype());
+      }
+      static_cast<float *>(ptr)[0] -=
+          log(exp(logits[i * num_classes + target_idx] - max_logit) / sum_exp);
     }
-    float sum_exp = 0.0f;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      sum_exp += exp(
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
-          max_logit);
-    }
-    // TODO(dcj): support multi datatypes later
-    if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else {
-      LOG(FATAL) << "Unsupported target data type: "
-                 << static_cast<int>(target->Dtype());
-    }
-  }
-  static_cast<float *>(output->DataPtr())[0] /= bs;
+    static_cast<float *>(ptr)[0] /= bs;
+  });
   return {output};
 }
 
@@ -84,44 +77,44 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
   CHECK_EQ(grad_output->Dims().size(), 0);
   auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   std::vector<float> softmax(bs * num_classes, 0.0f);
-  for (int64_t i = 0; i < bs; ++i) {
-    float max_logit = kNegativeInfinity;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      max_logit = std::max(
-          max_logit,
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
+  const auto input_read = ReadDense(input.get(), DataType::kFLOAT32);
+  const auto *logits = static_cast<const float *>(input_read.data);
+  const auto target_read = ReadDense(target.get());
+  const auto grad_output_read =
+      ReadDense(grad_output.get(), DataType::kFLOAT32);
+  WriteOutput(*grad_input, [&](void *ptr) {
+    for (int64_t i = 0; i < bs; ++i) {
+      float max_logit = kNegativeInfinity;
+      for (int64_t j = 0; j < num_classes; ++j) {
+        max_logit = std::max(max_logit, logits[i * num_classes + j]);
+      }
+      float sum_exp = 0.0f;
+      for (int64_t j = 0; j < num_classes; ++j) {
+        sum_exp += exp(logits[i * num_classes + j] - max_logit);
+      }
+      for (int64_t j = 0; j < num_classes; ++j) {
+        const auto idx = i * num_classes + j;
+        softmax[idx] = exp(logits[idx] - max_logit) / sum_exp;
+      }
     }
-    float sum_exp = 0.0f;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      sum_exp += exp(
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
-          max_logit);
+    for (int64_t i = 0; i < bs; ++i) {
+      int64_t target_idx;
+      if (target->Dtype() == DataType::kUINT8) {
+        target_idx = static_cast<const uint8_t *>(target_read.data)[i];
+      } else if (target->Dtype() == DataType::kINT64) {
+        target_idx = static_cast<const int64_t *>(target_read.data)[i];
+      } else {
+        LOG(FATAL) << "Unsupported target data type: "
+                   << static_cast<int>(target->Dtype());
+      }
+      for (int64_t j = 0; j < num_classes; ++j) {
+        const auto idx = i * num_classes + j;
+        static_cast<float *>(ptr)[idx] =
+            static_cast<const float *>(grad_output_read.data)[0] *
+            (softmax[idx] - (j == target_idx ? 1.0f : 0.0f)) / bs;
+      }
     }
-    for (int64_t j = 0; j < num_classes; ++j) {
-      const auto idx = i * num_classes + j;
-      softmax[idx] =
-          exp(static_cast<const float *>(input->DataPtr())[idx] - max_logit) /
-          sum_exp;
-    }
-  }
-  for (int64_t i = 0; i < bs; ++i) {
-    auto target_idx = 0;
-    // TODO(dcj): support multi datatypes later
-    if (target->Dtype() == DataType::kUINT8) {
-      target_idx = static_cast<const uint8_t *>(target->DataPtr())[i];
-    } else if (target->Dtype() == DataType::kINT64) {
-      target_idx = static_cast<const int64_t *>(target->DataPtr())[i];
-    } else {
-      LOG(FATAL) << "Unsupported target data type: "
-                 << static_cast<int>(target->Dtype());
-    }
-    for (int64_t j = 0; j < num_classes; ++j) {
-      const auto idx = i * num_classes + j;
-      static_cast<float *>(grad_input->DataPtr())[idx] =
-          static_cast<const float *>(grad_output->DataPtr())[0] *
-          (softmax[idx] - (j == target_idx ? 1.0f : 0.0f)) / bs;
-    }
-  }
+  });
   return {grad_input};
 }
 }  // namespace infini_train::kernels::cpu

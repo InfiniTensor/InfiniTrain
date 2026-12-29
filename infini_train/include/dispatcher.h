@@ -1,8 +1,13 @@
 #pragma once
 
+#include <stddef.h>
+
+#include <array>
+#include <functional>
 #include <map>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <type_traits>  // IWYU pragma: keep
 #include <utility>
 
@@ -56,31 +61,34 @@ class Dispatcher {
  public:
   using KeyT = std::pair<Device::DeviceType, std::string>;
 
+  using KeyView = std::pair<Device::DeviceType, std::string_view>;
+
   static Dispatcher &Instance();
+  const KernelFunction *FindKernel(KeyView key) const;
 
-  bool HasKernel(const KeyT &key) const;
+  bool HasKernel(KeyView key) const;
 
-  const KernelFunction &GetKernel(KeyT key) const;
+  const KernelFunction &GetKernel(KeyView key) const;
 
   template <typename FuncT>
   void Register(const KeyT &key, FuncT &&kernel) {
-    CHECK(!key_to_kernel_map_.contains(key))
+    auto &kernels = key_to_kernel_map_.at(static_cast<size_t>(key.first));
+    CHECK(kernels.try_emplace(key.second, kernel).second)
         << "Kernel already registered: " << key.second
         << " on device: " << static_cast<int>(key.first);
-    key_to_kernel_map_.emplace(key, kernel);
   }
 
   template <typename RetT, class... ArgsT>
-  RetT Call(KeyT key, ArgsT... args) const {
-    auto kernel = this->GetKernel(key);
-#ifdef PROFILE_MODE
-    SetProfileContext(key.second, key.first);
-#endif
+  RetT Call(KeyView key, ArgsT... args) const {
+    const auto &kernel = this->GetKernel(key);
     return kernel.Call<RetT>(std::forward<ArgsT>(args)...);
   }
 
  private:
-  std::map<KeyT, KernelFunction> key_to_kernel_map_;
+  // Index the fixed backend set once. Only the registered names own strings.
+  using Kernels = std::map<std::string, KernelFunction, std::less<>>;
+  std::array<Kernels, static_cast<size_t>(Device::DeviceType::kCount)>
+      key_to_kernel_map_;
 };
 
 }  // namespace infini_train

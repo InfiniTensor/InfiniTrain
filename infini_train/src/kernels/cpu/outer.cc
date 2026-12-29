@@ -11,7 +11,15 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
+namespace {
+using Matrix =
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+using Vector = Eigen::VectorXf;
+}  // namespace
+
 std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
                                      const std::shared_ptr<Tensor> &other) {
   /*
@@ -28,9 +36,17 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
   std::vector<int64_t> out_shape = {input_dims[0], other_dims[0]};
   auto output = std::make_shared<Tensor>(out_shape, DataType::kFLOAT32);
 
-  // [M, N] = [M, 1] * [1, N]
-  output->EigenMatrix() =
-      input->EigenVector().transpose() * other->EigenVector();
+  const auto x = ReadDense(input.get(), DataType::kFLOAT32);
+  const auto y = ReadDense(other.get(), DataType::kFLOAT32);
+  const Eigen::Map<const Vector> left(static_cast<const float *>(x.data),
+                                      input_dims[0]);
+  const Eigen::Map<const Vector> right(static_cast<const float *>(y.data),
+                                       other_dims[0]);
+  WriteOutput(*output, [&](void *ptr) {
+    Eigen::Map<Matrix> out(static_cast<float *>(ptr), input_dims[0],
+                           other_dims[0]);
+    out = left * right.transpose();
+  });
 
   return output;
 }
@@ -54,13 +70,21 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
       std::make_shared<Tensor>(std::vector<int64_t>{m}, DataType::kFLOAT32);
   auto grad_other =
       std::make_shared<Tensor>(std::vector<int64_t>{n}, DataType::kFLOAT32);
-  grad_input->Fill(0.0);
-  grad_other->Fill(0.0);
-
-  grad_input->EigenVector() =
-      grad_output->EigenMatrix() * other->EigenVector().transpose();
-  grad_other->EigenVector() =
-      grad_output->EigenMatrix().transpose() * input->EigenVector().transpose();
+  const auto x = ReadDense(input.get(), DataType::kFLOAT32);
+  const auto y = ReadDense(other.get(), DataType::kFLOAT32);
+  const auto seed = ReadDense(grad_output.get(), DataType::kFLOAT32);
+  const Eigen::Map<const Vector> left(static_cast<const float *>(x.data), m);
+  const Eigen::Map<const Vector> right(static_cast<const float *>(y.data), n);
+  const Eigen::Map<const Matrix> dy(static_cast<const float *>(seed.data), m,
+                                    n);
+  WriteOutput(*grad_input, [&](void *ptr) {
+    Eigen::Map<Vector> dx(static_cast<float *>(ptr), m);
+    dx = dy * right;
+  });
+  WriteOutput(*grad_other, [&](void *ptr) {
+    Eigen::Map<Vector> dother(static_cast<float *>(ptr), n);
+    dother = dy.transpose() * left;
+  });
 
   return {grad_input, grad_other};
 }

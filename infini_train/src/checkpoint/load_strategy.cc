@@ -55,8 +55,11 @@ std::shared_ptr<Tensor> ReadTensor(std::ifstream &stream,
   CHECK_EQ(read.byte_size, tensor->SizeInBytes())
       << "Tensor byte size mismatch for " << read.key << " in "
       << read.filename;
-  ReadAt(stream, read.data_offset, tensor->DataPtr(), read.byte_size, read.key,
-         read.filename);
+  if (read.byte_size > 0) {
+    auto write = tensor->BeginWrite();
+    ReadAt(stream, read.data_offset, write.MutableDataPtr(), read.byte_size,
+           read.key, read.filename);
+  }
   return tensor;
 }
 
@@ -100,11 +103,14 @@ std::shared_ptr<Tensor> ReadTensorRegion(std::ifstream &stream,
       static_cast<uint64_t>(read.source_offset) * inner * element_size;
   CHECK_EQ(outer * block_bytes, tensor->SizeInBytes());
 
-  auto *destination = static_cast<char *>(tensor->DataPtr());
-  for (uint64_t block = 0; block < outer; ++block) {
-    ReadAt(stream, first_block_offset + block * source_stride_bytes,
-           destination + block * block_bytes, block_bytes, read.key,
-           read.filename);
+  if (tensor->SizeInBytes() > 0) {
+    auto write = tensor->BeginWrite();
+    auto *destination = static_cast<char *>(write.MutableDataPtr());
+    for (uint64_t block = 0; block < outer; ++block) {
+      ReadAt(stream, first_block_offset + block * source_stride_bytes,
+             destination + block * block_bytes, block_bytes, read.key,
+             read.filename);
+    }
   }
   return tensor;
 }

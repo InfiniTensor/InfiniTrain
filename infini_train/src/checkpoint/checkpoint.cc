@@ -9,6 +9,7 @@
 #include <iterator>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -342,6 +343,49 @@ void Checkpoint::Load(const std::filesystem::path &checkpoint_dir,
     auto optimizer_sharded_state = checkpoint::BuildOptimizerShardedStateDict(
         model_sharded_state, optimizer->StateDict(),
         optimizer->NamedParameters());
+    // Parameter-specific step counters are optional. The saved checkpoint
+    // determines which to read, independently of this optimizer's history.
+    auto &targets = optimizer_sharded_state.tensors;
+    const std::string step_key(optimizers::kAdamStepKey);
+    const std::string step_prefix(optimizers::kAdamParameterStepPrefix);
+    const std::string moment_prefix(optimizers::kAdamFirstMomentPrefix);
+    const auto validate_step_entry =
+        [](const CheckpointMetadata::TensorEntry &entry) {
+          if (entry.dtype_str != kDataTypeToDesc.at(DataType::kINT64) ||
+              !entry.global_shape.empty() || !entry.local_shape.empty() ||
+              !entry.global_offset.empty() ||
+              !entry.axis_fragmentations.empty() || !entry.segments.empty() ||
+              entry.byte_size != sizeof(int64_t)) {
+            throw std::invalid_argument("Invalid Adam step metadata for key: " +
+                                        entry.key);
+          }
+        };
+    if (targets.contains(step_key)) {
+      bool found_step = false;
+      for (const auto &entry : metadata.tensors) {
+        if (entry.key == step_key) {
+          validate_step_entry(entry);
+          found_step = true;
+        }
+      }
+      if (!found_step) {
+        throw std::invalid_argument("Missing Adam step metadata: " + step_key);
+      }
+    }
+    std::erase_if(targets, [&](const auto &item) {
+      return item.first.starts_with(step_prefix);
+    });
+    for (const auto &entry : metadata.tensors) {
+      if (!entry.key.starts_with(step_prefix)) continue;
+      const auto moment =
+          targets.find(moment_prefix + entry.key.substr(step_prefix.size()));
+      if (moment == targets.end()) continue;  // Parameter on another stage.
+      validate_step_entry(entry);
+      auto counter = MakeShardedTensor(entry.key, DataType::kINT64, {});
+      counter.local_key =
+          step_prefix + moment->second.local_key.substr(moment_prefix.size());
+      targets.emplace(entry.key, std::move(counter));
+    }
     auto optimizer_plan =
         checkpoint::LoadPlanner::PlanReshard(metadata, optimizer_sharded_state);
     auto optimizer_result = strategy.Execute(checkpoint_dir, optimizer_plan);
@@ -384,7 +428,7 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
       ofs.write(reinterpret_cast<const char *>(&dim), sizeof(dim));
     }
 
-    Tensor cpu_tensor = tensor->To(Device());
+    const Tensor cpu_tensor = tensor->To(Device());
     uint64_t bytes = static_cast<uint64_t>(cpu_tensor.SizeInBytes());
     ofs.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
     const auto data_offset = ofs.tellp();
@@ -394,8 +438,12 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
         name, SavedTensorLocation{.data_offset = static_cast<uint64_t>(
                                       static_cast<std::streamoff>(data_offset)),
                                   .byte_size = bytes});
-    ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
-              static_cast<std::streamsize>(bytes));
+    if (bytes > 0) {
+      const auto *data = cpu_tensor.DataPtr();
+      const auto read = cpu_tensor.ReadLayout();
+      ofs.write(reinterpret_cast<const char *>(data),
+                static_cast<std::streamsize>(bytes));
+    }
   }
   return locations;
 }
@@ -436,8 +484,11 @@ Checkpoint::LoadStateDict(const std::filesystem::path &path) {
     auto tensor = std::make_shared<Tensor>(dims, dtype, Device());
     CHECK_EQ(bytes, tensor->SizeInBytes())
         << "Tensor bytes mismatch for key: " << name;
-    ifs.read(reinterpret_cast<char *>(tensor->DataPtr()),
-             static_cast<std::streamsize>(bytes));
+    if (bytes > 0) {
+      auto write = tensor->BeginWrite();
+      ifs.read(static_cast<char *>(write.MutableDataPtr()),
+               static_cast<std::streamsize>(bytes));
+    }
     state.emplace(name, tensor);
   }
 

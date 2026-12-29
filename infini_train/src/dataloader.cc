@@ -42,11 +42,15 @@ std::shared_ptr<Tensor> Stack(
                                           std::multiplies<int64_t>()));
   }
 
+  auto write = stacked_tensor->BeginWrite();
+  auto *dst = static_cast<uint8_t *>(write.MutableDataPtr());
   size_t offset = 0;
   for (const auto &tensor : tensors) {
-    memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
-           tensor->DataPtr(), tensor->SizeInBytes());
-    offset += tensor->SizeInBytes();
+    if (tensor->SizeInBytes() > 0) {
+      memcpy(dst + offset, std::as_const(*tensor).DataPtr(),
+             tensor->SizeInBytes());
+      offset += tensor->SizeInBytes();
+    }
   }
   return stacked_tensor;
 }

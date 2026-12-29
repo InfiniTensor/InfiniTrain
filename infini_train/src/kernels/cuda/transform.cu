@@ -12,6 +12,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/dense_pointers.cuh"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -55,9 +57,12 @@ std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
-        TrilForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), rows, cols, diagonal);
+        const auto input_read = ReadDense(input.get());
+        WriteOutput(*output, [&](void *ptr) {
+          TrilForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<const T *>(input_read.data), static_cast<T *>(ptr),
+              rows, cols, diagonal);
+        });
       },
       "CUDA TrilForward");
 
@@ -105,9 +110,12 @@ std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
       dtype,
       [=]<typename T>() {
         grad_input->Fill(0.0);
-        TrilBackwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), rows, cols, diagonal);
+        const auto grad_output_read = ReadDense(grad_output.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          TrilBackwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<const T *>(grad_output_read.data),
+              static_cast<T *>(ptr), rows, cols, diagonal);
+        });
       },
       "CUDA TrilBackward");
 
@@ -154,9 +162,12 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
-        TriuForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), rows, cols, diagonal);
+        const auto input_read = ReadDense(input.get());
+        WriteOutput(*output, [&](void *ptr) {
+          TriuForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<const T *>(input_read.data), static_cast<T *>(ptr),
+              rows, cols, diagonal);
+        });
       },
       "CUDA TriuForward");
 
@@ -203,9 +214,12 @@ std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
       dtype,
       [=]<typename T>() {
         grad_input->Fill(0.0);
-        TriuBackwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), rows, cols, diagonal);
+        const auto grad_output_read = ReadDense(grad_output.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          TriuBackwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<const T *>(grad_output_read.data),
+              static_cast<T *>(ptr), rows, cols, diagonal);
+        });
       },
       "CUDA TriuBackward");
 
@@ -280,38 +294,45 @@ std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
                                ->GetStream(device))
                            ->cuda_stream();
 
+  if (num_elements == 0) {
+    return output;
+  }
+
   // Allocate device memory for dims and strides
   // TODO(zbl): avoid using cudaMalloc?
-  int64_t *device_buffer;
-  cudaMallocAsync(&device_buffer, 3 * ndim * sizeof(int64_t), stream);
+  AsyncDeviceBuffer<int64_t> device_buffer(static_cast<size_t>(3 * ndim),
+                                           stream);
 
-  int64_t *in_dims_dev = device_buffer;
-  int64_t *in_strides_dev = device_buffer + ndim;
-  int64_t *out_strides_dev = device_buffer + 2 * ndim;
+  int64_t *in_dims_dev = device_buffer.data;
+  int64_t *in_strides_dev = device_buffer.data + ndim;
+  int64_t *out_strides_dev = device_buffer.data + 2 * ndim;
 
   std::vector<int64_t> host_buffer;
   host_buffer.insert(host_buffer.end(), in_dims.begin(), in_dims.end());
   host_buffer.insert(host_buffer.end(), in_strides.begin(), in_strides.end());
   host_buffer.insert(host_buffer.end(), out_strides.begin(), out_strides.end());
 
-  cudaMemcpyAsync(device_buffer, host_buffer.data(), 3 * ndim * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
+  CUDA_CHECK(cudaMemcpyAsync(device_buffer.data, host_buffer.data(),
+                             3 * ndim * sizeof(int64_t), cudaMemcpyHostToDevice,
+                             stream));
 
   int threads_per_block = 256;
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
-      [=]<typename T>() {
+      [&]<typename T>() {
+        const auto input_read = ReadDense(input.get());
+        // Preserve the legacy initialization and its observable kernel trace.
         output->Fill(0.0);
-        TransposeForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), in_dims_dev, in_strides_dev,
-            out_strides_dev, ndim, dim0, dim1, num_elements);
+        WriteOutput(*output, [&](void *ptr) {
+          TransposeForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
+              static_cast<const T *>(input_read.data), static_cast<T *>(ptr),
+              in_dims_dev, in_strides_dev, out_strides_dev, ndim, dim0, dim1,
+              num_elements);
+        });
       },
       "CUDA TransposeForward");
-
-  cudaFreeAsync(device_buffer, stream);
 
   return output;
 }
@@ -419,12 +440,16 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
     core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
         dtype,
         [=]<typename T>() {
-          MaskLeadsForwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(input->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(output->DataPtr()),
-                  common::cuda::Cast<T>(value), rows, inner);
+          const auto input_read = ReadDense(input.get());
+          const auto mask_casted_read = ReadDense(mask_casted.get());
+          WriteOutput(*output, [&](void *ptr) {
+            MaskLeadsForwardKernel<T>
+                <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                    static_cast<const T *>(input_read.data),
+                    static_cast<const T *>(mask_casted_read.data),
+                    static_cast<T *>(ptr), common::cuda::Cast<T>(value), rows,
+                    inner);
+          });
         },
         "CUDA MaskForward(rows)");
   } else {  // kTail
@@ -436,13 +461,16 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
     core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
         dtype,
         [=]<typename T>() {
-          MaskForwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(input->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(output->DataPtr()),
-                  common::cuda::Cast<T>(value), static_cast<int>(batch_size),
-                  static_cast<int>(mask_size));
+          const auto input_read = ReadDense(input.get());
+          const auto mask_casted_read = ReadDense(mask_casted.get());
+          WriteOutput(*output, [&](void *ptr) {
+            MaskForwardKernel<T>
+                <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                    static_cast<const T *>(input_read.data),
+                    static_cast<const T *>(mask_casted_read.data),
+                    static_cast<T *>(ptr), common::cuda::Cast<T>(value),
+                    static_cast<int>(batch_size), static_cast<int>(mask_size));
+          });
         },
         "CUDA MaskForward(tail)");
   }
@@ -500,11 +528,15 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
         dtype,
         [=]<typename T>() {
           grad_input->Fill(0.0);
-          MaskLeadsBackwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(grad_output->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(grad_input->DataPtr()), rows, inner);
+          const auto grad_output_read = ReadDense(grad_output.get());
+          const auto mask_casted_read = ReadDense(mask_casted.get());
+          WriteOutput(*grad_input, [&](void *ptr) {
+            MaskLeadsBackwardKernel<T>
+                <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                    static_cast<const T *>(grad_output_read.data),
+                    static_cast<const T *>(mask_casted_read.data),
+                    static_cast<T *>(ptr), rows, inner);
+          });
         },
         "CUDA MaskBackward(rows)");
   } else {  // kTail
@@ -518,12 +550,16 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
         dtype,
         [=]<typename T>() {
           grad_input->Fill(0.0);
-          MaskBackwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(grad_output->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(grad_input->DataPtr()),
-                  static_cast<int>(batch_size), static_cast<int>(mask_size));
+          const auto grad_output_read = ReadDense(grad_output.get());
+          const auto mask_casted_read = ReadDense(mask_casted.get());
+          WriteOutput(*grad_input, [&](void *ptr) {
+            MaskBackwardKernel<T>
+                <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                    static_cast<const T *>(grad_output_read.data),
+                    static_cast<const T *>(mask_casted_read.data),
+                    static_cast<T *>(ptr), static_cast<int>(batch_size),
+                    static_cast<int>(mask_size));
+          });
         },
         "CUDA MaskBackward(tail)");
   }
@@ -583,11 +619,13 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
-        RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
-                                        cuda_stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-            repeat);
+        const auto input_read = ReadDense(input.get());
+        WriteOutput(*output, [&](void *ptr) {
+          RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
+                                          cuda_stream>>>(
+              static_cast<const T *>(input_read.data), static_cast<T *>(ptr),
+              outer, dim_size, inner, repeat);
+        });
       },
       "CUDA RepeatInterleaveForward");
 
@@ -653,11 +691,13 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
       grad_output->Dtype(),
       [=]<typename T>() {
         grad_input->Fill(0.0);
-        RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                         cuda_stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
-            repeat);
+        const auto grad_output_read = ReadDense(grad_output.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
+                                           cuda_stream>>>(
+              static_cast<const T *>(grad_output_read.data),
+              static_cast<T *>(ptr), outer, dim_size, inner, repeat);
+        });
       },
       "CUDA RepeatInterleaveBackward");
 

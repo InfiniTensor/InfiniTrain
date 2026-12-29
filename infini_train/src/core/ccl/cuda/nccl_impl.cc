@@ -1,18 +1,28 @@
 #include "infini_train/src/core/ccl/cuda/nccl_impl.h"
 
+#include <ostream>
+#include <unordered_map>
 #include <vector>
 
 #include <nccl.h>
 
+#if NCCL_VERSION_CODE < NCCL_VERSION(2, 28, 3)
+#include <cuda_runtime.h>
+#endif
+
 #include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/core/ccl/ccl_common.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 
 #include "infini_train/src/core/ccl/cuda/nccl_common.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+
+#include <driver_types.h>
 
 namespace infini_train::core::cuda {
 namespace {
