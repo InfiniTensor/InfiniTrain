@@ -212,106 +212,84 @@ std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
   return grad_input;
 }
 
+namespace {
+constexpr int kMaxTransposeRank = 16;
+
+struct TransposeParams {
+  int ndim;
+  int64_t out_dims[kMaxTransposeRank];
+  int64_t in_strides[kMaxTransposeRank];
+};
+}  // namespace
+
 template <typename T>
 __global__ void TransposeForwardKernel(const T *input, T *output,
-                                       const int64_t *in_dims,
-                                       const int64_t *in_strides,
-                                       const int64_t *out_strides, int64_t ndim,
-                                       int64_t dim0, int64_t dim1,
+                                       const TransposeParams params,
                                        int64_t num_elements) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= num_elements) {
     return;
   }
 
+  // Decode the contiguous output index and accumulate the input offset.
   int64_t remaining = idx;
-  // TODO(zbl): assume ndim <= 8 here
-  int64_t coords[8];
-
-  // 1. decode coord from output index
-  for (int i = 0; i < ndim; ++i) {
-    coords[i] = remaining / out_strides[i];
-    remaining %= out_strides[i];
+  int64_t offset = 0;
+  for (int i = params.ndim - 1; i > 0; --i) {
+    offset += (remaining % params.out_dims[i]) * params.in_strides[i];
+    remaining /= params.out_dims[i];
   }
-
-  // 2. swap the coordinates
-  int64_t tmp = coords[dim0];
-  coords[dim0] = coords[dim1];
-  coords[dim1] = tmp;
-
-  // 3. compute input flat index
-  int64_t in_flat_idx = 0;
-  for (int i = 0; i < ndim; ++i) {
-    in_flat_idx += coords[i] * in_strides[i];
-  }
-
-  output[idx] = input[in_flat_idx];
+  output[idx] = input[offset + remaining * params.in_strides[0]];
 }
 
 std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
                                          int64_t dim0, int64_t dim1) {
-  // TODO(zbl): assume ndim <= 8 here
-  CHECK_LE(input->Dims().size(), 8);
-  dim0 = dim0 < 0 ? dim0 + input->Dims().size() : dim0;
-  dim1 = dim1 < 0 ? dim1 + input->Dims().size() : dim1;
-  CHECK(dim0 >= 0 && dim0 < input->Dims().size() && dim1 >= 0 &&
-        dim1 < input->Dims().size());
+  const auto &in_dims = input->Dims();
+  CHECK_LE(in_dims.size(), kMaxTransposeRank)
+      << "CUDA Transpose supports at most " << kMaxTransposeRank
+      << " dimensions";
+  const int ndim = static_cast<int>(in_dims.size());
+  dim0 = dim0 < 0 ? dim0 + ndim : dim0;
+  dim1 = dim1 < 0 ? dim1 + ndim : dim1;
+  CHECK(dim0 >= 0 && dim0 < ndim && dim1 >= 0 && dim1 < ndim);
 
-  auto in_dims = input->Dims();
-  std::vector<int64_t> out_dims = in_dims;
+  auto out_dims = in_dims;
   std::swap(out_dims[dim0], out_dims[dim1]);
-
-  auto dtype = input->Dtype();
-  auto output = std::make_shared<Tensor>(out_dims, dtype, input->GetDevice());
-  int64_t ndim = in_dims.size();
-  int64_t num_elements = output->NumElements();
-
-  // compute strides of in_dims and out_dims
-  std::vector<int64_t> in_strides(ndim, 1);
-  std::vector<int64_t> out_strides(ndim, 1);
-  for (int i = ndim - 2; i >= 0; --i) {
-    in_strides[i] = in_strides[i + 1] * in_dims[i + 1];
-    out_strides[i] = out_strides[i + 1] * out_dims[i + 1];
+  const auto device = input->GetDevice();
+  const auto dtype = input->Dtype();
+  auto output = std::make_shared<Tensor>(out_dims, dtype, device);
+  const int64_t num_elements = output->NumElements();
+  if (num_elements == 0) {
+    return output;
   }
 
-  auto device = input->GetDevice();
-  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
-                           infini_train::core::GetDeviceGuardImpl(device.type())
-                               ->GetStream(device))
-                           ->cuda_stream();
+  TransposeParams params{};
+  params.ndim = ndim;
+  int64_t stride = 1;
+  for (int i = ndim - 1; i >= 0; --i) {
+    params.out_dims[i] = out_dims[i];
+    params.in_strides[i] = stride;
+    stride *= in_dims[i];
+  }
+  // Index input strides by output axis, keeping output writes contiguous.
+  std::swap(params.in_strides[dim0], params.in_strides[dim1]);
 
-  // Allocate device memory for dims and strides
-  // TODO(zbl): avoid using cudaMalloc?
-  int64_t *device_buffer;
-  cudaMallocAsync(&device_buffer, 3 * ndim * sizeof(int64_t), stream);
-
-  int64_t *in_dims_dev = device_buffer;
-  int64_t *in_strides_dev = device_buffer + ndim;
-  int64_t *out_strides_dev = device_buffer + 2 * ndim;
-
-  std::vector<int64_t> host_buffer;
-  host_buffer.insert(host_buffer.end(), in_dims.begin(), in_dims.end());
-  host_buffer.insert(host_buffer.end(), in_strides.begin(), in_strides.end());
-  host_buffer.insert(host_buffer.end(), out_strides.begin(), out_strides.end());
-
-  cudaMemcpyAsync(device_buffer, host_buffer.data(), 3 * ndim * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-
-  int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
+  const auto stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
+                          infini_train::core::GetDeviceGuardImpl(device.type())
+                              ->GetStream(device))
+                          ->cuda_stream();
+  constexpr int threads_per_block = 256;
+  const int num_blocks =
+      (num_elements + threads_per_block - 1) / threads_per_block;
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
       [=]<typename T>() {
-        output->Fill(0.0);
         TransposeForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
             static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), in_dims_dev, in_strides_dev,
-            out_strides_dev, ndim, dim0, dim1, num_elements);
+            static_cast<T *>(output->DataPtr()), params, num_elements);
       },
       "CUDA TransposeForward");
-
-  cudaFreeAsync(device_buffer, stream);
 
   return output;
 }
