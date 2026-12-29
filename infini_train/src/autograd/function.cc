@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <ostream>
+#include <typeinfo>
 #include <unordered_set>
 
 #include "glog/logging.h"
@@ -8,6 +9,7 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
@@ -505,6 +507,43 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     }
     next_functions_.clear();
   }
+}
+
+bool Function::CanReuseLinearOutput(
+    const std::vector<std::shared_ptr<Tensor>> &grads) const {
+  // Check before GetSavedTensors adds local references. Never overwrite
+  // saved values on a direct call to Backward, or while hooks can see them.
+  if (&grads != &grad_outputs_ || next_functions_.empty() ||
+      !backward_pre_hooks_.empty() || !backward_post_hooks_.empty() ||
+      ctx_.saved_tensor_entries_.empty()) {
+    return false;
+  }
+  const auto &saved = ctx_.saved_tensor_entries_.front();
+  const auto &t = saved.tensor;
+  if (saved.unpack || !t || t.use_count() != 1 || !t->HasUniqueStorage() ||
+      !t->GetDevice().IsCUDA() || !t->IsContiguous() || t->StorageOffset() ||
+      t->is_leaf()) {
+    return false;
+  }
+  // A non-owning shared_ptr with a separate control block cannot prove
+  // exclusivity via use_count alone.
+  const auto owner = t->weak_from_this();
+  if (t.owner_before(owner) || owner.owner_before(t)) {
+    return false;
+  }
+  // A bias reduction, branch accumulation or hook needs the FP32 gradient.
+  const auto *parent = next_functions_.front().first.get();
+  if (!parent || typeid(*parent) != typeid(Linear) ||
+      t->grad_fn().get() != parent || parent->next_functions_.size() != 2 ||
+      parent->dependencies_number_ != 1 || parent->dependencies_reached_ ||
+      !parent->backward_pre_hooks_.empty() ||
+      !parent->backward_post_hooks_.empty()) {
+    return false;
+  }
+  const auto &args = parent->ctx_.saved_tensor_entries_;
+  return args.size() == 2 && args[0].tensor && args[1].tensor &&
+         args[0].tensor->Dtype() == t->Dtype() &&
+         args[1].tensor->Dtype() == t->Dtype();
 }
 
 void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }

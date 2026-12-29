@@ -1,5 +1,6 @@
 #include "infini_train/include/autograd/loss.h"
 
+#include <typeinfo>
 #include <utility>
 
 #include "glog/logging.h"
@@ -39,6 +40,8 @@ std::vector<std::shared_ptr<Tensor>> CrossEntropy::Forward(
 
 std::vector<std::shared_ptr<Tensor>> CrossEntropy::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const bool reuse = typeid(*this) == typeid(CrossEntropy) &&
+                     CanReuseLinearOutput(grad_outputs);
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK(saved_tensors.size() == 2 || saved_tensors.size() == 3);
   const auto &input = saved_tensors[0];
@@ -49,8 +52,9 @@ std::vector<std::shared_ptr<Tensor>> CrossEntropy::Backward(
   auto device = input->GetDevice().type();
   if (saved_tensors.size() == 3 && grad_output->Dtype() == DataType::kFLOAT32) {
     auto grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "CrossEntropyBackwardWithStats"}, input, target, grad_output,
-        saved_tensors[2]);
+        {device, reuse ? "CrossEntropyBackwardReuseLogits"
+                       : "CrossEntropyBackwardWithStats"},
+        input, target, grad_output, saved_tensors[2]);
     return {grad_input, nullptr};
   }
   auto grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

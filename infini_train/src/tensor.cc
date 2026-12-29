@@ -187,6 +187,8 @@ bool Tensor::SharesStorageWith(const Tensor &other) const {
   return buffer_ && buffer_ == other.buffer_;
 }
 
+bool Tensor::HasUniqueStorage() const { return buffer_.use_count() == 1; }
+
 size_t Tensor::NumElements() const { return num_elements_; }
 
 DataType Tensor::Dtype() const { return dtype_; }

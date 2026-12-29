@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <vector>
@@ -8,13 +9,20 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/activations.h"
+#include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/loss.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
+
+namespace infini_train::autograd {
+class Function;
+}
 
 using namespace infini_train;
 
@@ -112,6 +120,83 @@ TEST_P(AutogradLossTest, CrossEntropyAutocastMatchesExplicitFloat) {
     const auto *data = static_cast<const float *>(host.DataPtr());
     test::ExpectTensorNear(
         grads[0], std::vector<float>(data, data + host.NumElements()), 0.f);
+  }
+}
+
+TEST_P(AutogradLossTest, LinearGradientReusePreservesAliasesAndGradients) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA intermediate reuse";
+  }
+  const auto device = GetDevice();
+  auto equal = [&](const std::shared_ptr<Tensor> &a,
+                   const std::shared_ptr<Tensor> &b) {
+    ASSERT_TRUE(a && b);
+    ASSERT_EQ(a->Dims(), b->Dims());
+    ASSERT_EQ(a->Dtype(), b->Dtype());
+    auto x = a->To(Device());
+    auto y = b->To(Device());
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    EXPECT_EQ(std::memcmp(x.DataPtr(), y.DataPtr(), x.SizeInBytes()), 0);
+  };
+  auto target = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                         DataType::kINT64, device);
+  target->Fill(2);
+  for (bool gated : {false, true}) {
+    for (bool amp : {false, true}) {
+      std::shared_ptr<Tensor> ref_input, ref_weight, ref_values;
+      for (int mode : {0, 1, 2, 3}) {
+        const int width = gated ? 24 : 13;
+        auto make = [&](int rows) {
+          std::vector<float> data(rows * 8);
+          for (size_t j = 0; j < data.size(); ++j) {
+            data[j] = (static_cast<int>(j % 17) - 8) * 0.125f;
+          }
+          return std::make_shared<Tensor>(data.data(),
+                                          std::vector<int64_t>{rows, 8},
+                                          DataType::kFLOAT32, device)
+              ->RequiresGrad();
+        };
+        auto x = make(3);
+        auto w = make(width);
+        auto linear = std::make_shared<autograd::Linear>();
+        std::shared_ptr<Tensor> packed, loss, observed;
+        auto hook = mode == 3
+                        ? linear->RegisterBackwardPreHook(
+                              [&](autograd::Function *, const auto &grads) {
+                                observed = grads.at(0);
+                              })
+                        : nullptr;
+        {
+          AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+          if (!amp) guard.Disable();
+          packed = linear->Apply({x, w})[0];
+          auto logits =
+              gated ? std::make_shared<autograd::SwiGLU>()->Apply({packed})[0]
+                    : packed;
+          loss = std::make_shared<autograd::CrossEntropy>()->Apply(
+              {logits, target})[0];
+        }
+        // Keep the same tensor, keep a separate alias, drop all references,
+        // or request the unrounded gradient through a consumer hook.
+        if (mode == 1) packed = packed->Detach();
+        if (mode >= 2) packed.reset();
+        loss->Backward();
+        if (mode == 0) {
+          ref_values = packed;
+          ref_input = x->grad();
+          ref_weight = w->grad();
+          ASSERT_TRUE(ref_input && ref_weight);
+        } else {
+          equal(x->grad(), ref_input);
+          equal(w->grad(), ref_weight);
+          if (mode == 1) equal(packed, ref_values);
+          if (mode == 3) {
+            ASSERT_TRUE(observed);
+            EXPECT_EQ(observed->Dtype(), DataType::kFLOAT32);
+          }
+        }
+      }
+    }
   }
 }
 

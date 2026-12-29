@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/activations.h"
 
 #include <ostream>
+#include <typeinfo>
 
 #include "glog/logging.h"
 
@@ -88,6 +89,8 @@ void SwiGLU::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> SwiGLU::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const bool reuse =
+      typeid(*this) == typeid(SwiGLU) && CanReuseLinearOutput(grad_outputs);
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   CHECK_EQ(grad_outputs.size(), 1);
@@ -96,6 +99,7 @@ std::vector<std::shared_ptr<Tensor>> SwiGLU::Backward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SwiGLUBackward"}, input, grad_output)};
+      {device, reuse ? "SwiGLUBackwardReuseInput" : "SwiGLUBackward"}, input,
+      grad_output)};
 }
 }  // namespace infini_train::autograd

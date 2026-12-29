@@ -126,6 +126,11 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  // A consuming backward pass can reuse the storage of a dead, unaliased
+  // linear output for its gradient in the GEMM dtype.
+  bool CanReuseLinearOutput(
+      const std::vector<std::shared_ptr<Tensor>> &grads) const;
+
   FunctionCtx ctx_;
 
  private:

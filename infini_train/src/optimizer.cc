@@ -148,6 +148,22 @@ Adam::Adam(const NamedParameterList &named_params, float learning_rate,
 void Adam::Step() {
   ++t_;
 
+  // A backend can coalesce independent updates on one stream. If it declines
+  // the batch, no update has been enqueued and the original ordering is safe.
+  if (params_.size() > 1) {
+    const auto device = params_.front()->GetDevice();
+    const Dispatcher::KeyT key{device.type(), "TryAdamBatch"};
+    auto &dispatcher = Dispatcher::Instance();
+    if (dispatcher.HasKernel(key)) {
+      using Tensors = const std::vector<std::shared_ptr<Tensor>> &;
+      core::DeviceGuard guard(device);
+      if (dispatcher.GetKernel(key).Call<bool, Tensors, Tensors, Tensors>(
+              params_, m_, v_, learning_rate_, beta1_, beta2_, eps_, t_)) {
+        return;
+      }
+    }
+  }
+
   for (size_t i = 0; i < params_.size(); ++i) {
     auto &param = params_[i];
     const auto &grad = param->grad();

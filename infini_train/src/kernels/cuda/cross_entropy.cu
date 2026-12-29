@@ -2,6 +2,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 #include <utility>
 
 #include <cub/block/block_reduce.cuh>
@@ -141,11 +142,11 @@ CrossEntropyForwardWithStats(const std::shared_ptr<Tensor> &input,
 
 // Multiple blocks can process one vocabulary row: its normalization is
 // already known and each thread owns a disjoint range of gradient elements.
-template <typename Target, typename Input>
+template <typename Target, typename Input, typename Output>
 __global__ void CrossEntropyGradientFromStatsKernel(
-    const Input *__restrict__ input, const Target *__restrict__ target,
+    const Input *input, const Target *__restrict__ target,
     const float2 *__restrict__ stats, const float *grad_output,
-    float *__restrict__ grad_input, int rows, int classes) {
+    Output *grad_input, int rows, int classes) {
   const int row = blockIdx.x;
   const float2 norm = stats[row];
   const float scale = 1.0f / norm.y;
@@ -155,12 +156,15 @@ __global__ void CrossEntropyGradientFromStatsKernel(
   for (int64_t c = blockIdx.y * blockDim.x + threadIdx.x; c < classes;
        c += blockDim.x * gridDim.y) {
     const float val = expf(common::cuda::Cast<float>(input[base + c]) - norm.x);
-    grad_input[base + c] =
-        (val * scale - (c == label)) * inv_rows * grad_output[0];
+    // Normalization is already saved. Each lane reads its own logit once
+    // before replacing it. Round only after finishing the FP32 gradient.
+    grad_input[base + c] = common::cuda::Cast<Output>(
+        (val * scale - (c == label)) * inv_rows * grad_output[0]);
   }
 }
 
-std::shared_ptr<Tensor> CrossEntropyBackwardWithStats(
+template <bool Reuse>
+std::shared_ptr<Tensor> CrossEntropyGradientFromStats(
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &stats) {
@@ -168,8 +172,9 @@ std::shared_ptr<Tensor> CrossEntropyBackwardWithStats(
   CHECK(grad_output->Dtype() == DataType::kFLOAT32);
   CHECK(stats->Dtype() == DataType::kFLOAT32);
   const auto device = input->GetDevice();
-  auto grad =
-      std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, device);
+  auto grad = Reuse ? input->Detach()
+                    : std::make_shared<Tensor>(input->Dims(),
+                                               DataType::kFLOAT32, device);
   if (!input->NumElements()) {
     return grad;
   }
@@ -186,15 +191,31 @@ std::shared_ptr<Tensor> CrossEntropyBackwardWithStats(
       DataTypeList<DataType::kFLOAT32, DataType::kBFLOAT16>>(
       {target->Dtype(), input->Dtype()},
       [=]<typename Target, typename Input>() {
+        using Output = std::conditional_t<Reuse, Input, float>;
         CrossEntropyGradientFromStatsKernel<<<grid, 256, 0, stream>>>(
             static_cast<const Input *>(input->DataPtr()),
             static_cast<const Target *>(target->DataPtr()),
             static_cast<const float2 *>(stats->DataPtr()),
             static_cast<const float *>(grad_output->DataPtr()),
-            static_cast<float *>(grad->DataPtr()), rows, classes);
+            static_cast<Output *>(grad->DataPtr()), rows, classes);
       },
       "CUDA CrossEntropyBackwardWithStats");
   return grad;
+}
+
+std::shared_ptr<Tensor> CrossEntropyBackwardWithStats(
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &stats) {
+  return CrossEntropyGradientFromStats<false>(input, target, grad_output,
+                                              stats);
+}
+
+// Dispatcher::Call passes the handles by value to its type-erased entry.
+std::shared_ptr<Tensor> CrossEntropyBackwardReuseLogits(
+    std::shared_ptr<Tensor> input, std::shared_ptr<Tensor> target,
+    std::shared_ptr<Tensor> grad_output, std::shared_ptr<Tensor> stats) {
+  return CrossEntropyGradientFromStats<true>(input, target, grad_output, stats);
 }
 
 std::shared_ptr<Tensor> CrossEntropyForward(
@@ -381,6 +402,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
 
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyForwardWithStats)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackwardWithStats)
+REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackwardReuseLogits)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
 

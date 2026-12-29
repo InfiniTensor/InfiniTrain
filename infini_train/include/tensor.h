@@ -91,6 +91,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   // Offset from the start of the shared buffer, in elements.
   size_t StorageOffset() const;
   bool SharesStorageWith(const Tensor &other) const;
+  bool HasUniqueStorage() const;
   size_t NumElements() const;
   DataType Dtype() const;
 
