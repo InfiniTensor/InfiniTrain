@@ -107,6 +107,10 @@ struct TransformerConfig {
   // RoPE config
   float rope_theta = 500000.0f;  // theta in RoPE
   bool use_scaled_rope = false;  // scaled RoPE
+  float rope_scaling_factor = 8.0f;
+  float rope_low_freq_factor = 1.0f;
+  float rope_high_freq_factor = 4.0f;
+  float rope_original_max_position_embeddings = 8192.0f;
   bool rotary_interleaved =
       false;  // True is rotate pairs of even and odd dimensions (RoFormer
               // style), False is rotate pairs of first half and second half

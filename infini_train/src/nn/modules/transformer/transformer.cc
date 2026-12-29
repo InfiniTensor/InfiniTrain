@@ -244,7 +244,9 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
       autograd::NoGradGuard no_grad;
       buffers_[kFreqsCisName] = PrecomputeFreqsCis(
           head_dim, config_.block_size * 2, config_.rope_theta,
-          config_.use_scaled_rope, device);
+          config_.use_scaled_rope, device, config_.rope_scaling_factor,
+          config_.rope_low_freq_factor, config_.rope_high_freq_factor,
+          config_.rope_original_max_position_embeddings);
     }
 
     const auto local_t =

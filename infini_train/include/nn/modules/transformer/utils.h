@@ -9,10 +9,11 @@
 
 namespace infini_train {
 // RoPE helper method
-std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
-                                           float theta = 10000.0f,
-                                           bool use_scaled = false,
-                                           Device device = Device());
+std::shared_ptr<Tensor> PrecomputeFreqsCis(
+    int64_t dim, int64_t end, float theta = 10000.0f, bool use_scaled = false,
+    Device device = Device(), float scale_factor = 8.0f,
+    float low_freq_factor = 1.0f, float high_freq_factor = 4.0f,
+    float old_context_len = 8192.0f);
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
 ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,

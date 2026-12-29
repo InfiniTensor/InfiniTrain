@@ -15,18 +15,92 @@
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
-std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
-                                           float theta, bool use_scaled,
-                                           Device device) {
+namespace {
+constexpr double kTwoPi = 6.28318530717958647692;
+
+// Llama 3 frequency scaling (matches Meta `apply_scaling` / HF
+// `_compute_llama3_parameters`) and cos/sin table generation in fp64 on CPU.
+// Computing cos/sin in fp64 on host avoids CUDA fast-math __cosf/__sinf range-
+// reduction error at large positions (e.g. pos >= 8192) and guarantees exact
+// cross-device parity; runs once at initialization.
+std::shared_ptr<Tensor> BuildScaledFreqsCis(int64_t dim, int64_t end,
+                                            float theta, float scale_factor,
+                                            float low_freq_factor,
+                                            float high_freq_factor,
+                                            float old_context_len,
+                                            Device device) {
+  CHECK_GE(end, 0) << "PrecomputeFreqsCis requires non-negative end";
+  CHECK_EQ(dim % 2, 0) << "PrecomputeFreqsCis requires even head dim";
+  CHECK_GT(theta, 0.0f) << "rope_theta must be positive";
+  CHECK_GT(scale_factor, 0.0f) << "rope scale_factor must be positive";
+  CHECK_GT(old_context_len, 0.0f) << "rope old_context_len must be positive";
+  CHECK_GT(low_freq_factor, 0.0f) << "rope low_freq_factor must be positive";
+  CHECK_GT(high_freq_factor, low_freq_factor)
+      << "rope high_freq_factor must be greater than low_freq_factor";
+
+  const double low_freq_wavelen =
+      static_cast<double>(old_context_len) / low_freq_factor;
+  const double high_freq_wavelen =
+      static_cast<double>(old_context_len) / high_freq_factor;
+  const double factor = static_cast<double>(scale_factor);
+  const double old_ctx = static_cast<double>(old_context_len);
+  const double low_f = static_cast<double>(low_freq_factor);
+  const double high_f = static_cast<double>(high_freq_factor);
+  const double base = static_cast<double>(theta);
+
+  const int64_t n_freq = dim / 2;
+  std::vector<double> scaled_freqs(n_freq);
+  for (int64_t i = 0; i < n_freq; ++i) {
+    const double exponent = static_cast<double>(2 * i) / dim;
+    const double freq = 1.0 / std::pow(base, exponent);
+    const double wavelen = kTwoPi / freq;
+    double out_freq = freq;
+    if (wavelen < high_freq_wavelen) {
+      out_freq = freq;
+    } else if (wavelen > low_freq_wavelen) {
+      out_freq = freq / factor;
+    } else {
+      const double smooth = (old_ctx / wavelen - low_f) / (high_f - low_f);
+      out_freq = (1.0 - smooth) * (freq / factor) + smooth * freq;
+    }
+    scaled_freqs[i] = out_freq;
+  }
+
+  std::vector<float> table(static_cast<size_t>(end * n_freq) * 2);
+  for (int64_t pos = 0; pos < end; ++pos) {
+    const double p = static_cast<double>(pos);
+    const size_t row_base = static_cast<size_t>(pos * n_freq) * 2;
+    for (int64_t i = 0; i < n_freq; ++i) {
+      const double angle = p * scaled_freqs[i];
+      table[row_base + static_cast<size_t>(i) * 2] =
+          static_cast<float>(std::cos(angle));
+      table[row_base + static_cast<size_t>(i) * 2 + 1] =
+          static_cast<float>(std::sin(angle));
+    }
+  }
+
+  auto freqs_cis_cpu = std::make_shared<Tensor>(
+      table.data(), std::vector<int64_t>{end, n_freq, 2}, DataType::kFLOAT32);
+  if (device.type() == Device::DeviceType::kCPU) {
+    return freqs_cis_cpu;
+  }
+  return std::make_shared<Tensor>(freqs_cis_cpu->To(device));
+}
+}  // namespace
+
+std::shared_ptr<Tensor> PrecomputeFreqsCis(
+    int64_t dim, int64_t end, float theta, bool use_scaled, Device device,
+    float scale_factor, float low_freq_factor, float high_freq_factor,
+    float old_context_len) {
   auto dtype = DataType::kFLOAT32;
   CHECK_GE(dim, 2) << "dim must be >= 2 for slicing";
 
+  if (use_scaled) {
+    return BuildScaledFreqsCis(dim, end, theta, scale_factor, low_freq_factor,
+                               high_freq_factor, old_context_len, device);
+  }
   auto arange = nn::init::Arange(0, dim, dtype, device)->Slice(0, 0, dim, 2);
   auto freqs = 1.0f / nn::function::Pow(theta, arange / float(dim));
-  // TODO(zbl): use_scaled
-  // if (use_scaled) {
-  //     freqs = ApplyScaling(freqs, 8192.0f);
-  // }
   auto t = nn::init::Arange(0, end, dtype, device);
   // (end, dim / 2)
   auto freqs_outer = t->Outer(freqs);
