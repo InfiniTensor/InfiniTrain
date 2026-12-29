@@ -1,13 +1,13 @@
 #include "infini_train/include/autograd/no_op.h"
 
 #include <optional>
-#include <ostream>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> NoOp::Forward(
@@ -35,9 +35,12 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
     if (strides) {
       return {grad_output->AliasView(input_dims_, *strides, 0)};
     }
-    VLOG(1)
-        << "View backward materializes a gradient with incompatible strides";
-    return {grad_output->Reshape(input_dims_)};
+    utils::StrideFeedback::Instance().Record(
+        kType, "backward", grad_output->GetDevice().type(),
+        utils::StrideSupportStatus::kMaterializedFallback,
+        "incompatible_view_gradient", grad_output->Dims(),
+        grad_output->Strides(), grad_output->StorageOffset());
+    return {grad_output->Contiguous()->View(input_dims_)};
   }
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

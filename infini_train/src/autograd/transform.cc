@@ -81,10 +81,11 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
   if (has_contiguous && !feedback.ShouldUseLegacyViewOp(kType, device)) {
     return {TryView(*input)};
   }
-  feedback.Record(
-      kType, "forward", device, utils::StrideSupportStatus::kLegacyOpFallback,
-      has_contiguous ? "fallback_mode_enabled" : "backend_missing_contiguous",
-      input->Dims(), input->Strides(), input->StorageOffset());
+  feedback.Record(kType, "forward", device,
+                  utils::StrideSupportStatus::kLegacyOpFallback,
+                  has_contiguous ? feedback.FallbackReason(kType)
+                                 : "backend_missing_contiguous",
+                  input->Dims(), input->Strides(), input->StorageOffset());
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "TransposeForward"}, input, dim0_, dim1_)};
 }
@@ -100,11 +101,12 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
   if (has_contiguous && !feedback.ShouldUseLegacyViewOp(kType, device)) {
     return {TryView(*grad_output)};
   }
-  feedback.Record(
-      kType, "backward", device, utils::StrideSupportStatus::kLegacyOpFallback,
-      has_contiguous ? "fallback_mode_enabled" : "backend_missing_contiguous",
-      grad_output->Dims(), grad_output->Strides(),
-      grad_output->StorageOffset());
+  feedback.Record(kType, "backward", device,
+                  utils::StrideSupportStatus::kLegacyOpFallback,
+                  has_contiguous ? feedback.FallbackReason(kType)
+                                 : "backend_missing_contiguous",
+                  grad_output->Dims(), grad_output->Strides(),
+                  grad_output->StorageOffset());
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
 }
@@ -293,10 +295,11 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
       Dispatcher::Instance().HasKernel({device, "ContiguousForward"});
   auto &feedback = utils::StrideFeedback::Instance();
   if (!has_contiguous || feedback.ShouldUseLegacyViewOp(kType, device)) {
-    feedback.Record(
-        kType, "forward", device, utils::StrideSupportStatus::kLegacyOpFallback,
-        has_contiguous ? "fallback_mode_enabled" : "backend_missing_contiguous",
-        input->Dims(), input->Strides(), input->StorageOffset());
+    feedback.Record(kType, "forward", device,
+                    utils::StrideSupportStatus::kLegacyOpFallback,
+                    has_contiguous ? feedback.FallbackReason(kType)
+                                   : "backend_missing_contiguous",
+                    input->Dims(), input->Strides(), input->StorageOffset());
     return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
         {device, "SplitForward"}, input, split_size_, dim_)};
   }
@@ -451,10 +454,11 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
   if (has_contiguous && !feedback.ShouldUseLegacyViewOp(kType, device)) {
     return {input->AliasView(dims, strides, element_offset)};
   }
-  feedback.Record(
-      kType, "forward", device, utils::StrideSupportStatus::kLegacyOpFallback,
-      has_contiguous ? "fallback_mode_enabled" : "backend_missing_contiguous",
-      input->Dims(), input->Strides(), input->StorageOffset());
+  feedback.Record(kType, "forward", device,
+                  utils::StrideSupportStatus::kLegacyOpFallback,
+                  has_contiguous ? feedback.FallbackReason(kType)
+                                 : "backend_missing_contiguous",
+                  input->Dims(), input->Strides(), input->StorageOffset());
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SliceForward"}, input, starts_, ends_, steps_)};
 }

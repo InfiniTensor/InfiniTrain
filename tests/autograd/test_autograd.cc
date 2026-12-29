@@ -1,6 +1,8 @@
 #include <stdint.h>
 
 #include <memory>
+#include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,6 +23,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 #include "tests/common/test_utils.h"
 
@@ -764,6 +767,66 @@ TEST_P(AutogradBackwardTest, MulBackward) {
   grad->Fill(1.0f);
   auto grad_inputs = mul_fn->Backward({grad});
   EXPECT_EQ(grad_inputs.size(), 2);
+}
+
+TEST_P(AutogradBackwardTest, StrideFeedbackSeparatesCopiesFromReasons) {
+  auto &feedback = utils::StrideFeedback::Instance();
+  struct Restore {
+    utils::StrideFeedback &tracker;
+    utils::StrideFallbackMode mode;
+    bool enabled;
+    std::unordered_set<std::string> ops;
+    ~Restore() {
+      tracker.SetFallbackOps(std::move(ops));
+      tracker.SetFallbackMode(mode);
+      tracker.SetEnabled(enabled);
+      tracker.ResetStats();
+    }
+  } restore{feedback, feedback.fallback_mode(), feedback.enabled(),
+            feedback.fallback_ops()};
+  feedback.SetEnabled(true);
+  feedback.SetFallbackMode(utils::StrideFallbackMode::kNone);
+  feedback.SetFallbackOps({});
+  constexpr float values[] = {1, 2, 3, 4, 5, 6};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{3, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  auto t = base->Transpose(0, 1);
+  auto check = [&](const std::string &reason) {
+    int copies = 0;
+    int causes = 0;
+    for (const auto &entry : feedback.SnapshotRecords()) {
+      if (entry.status == utils::StrideSupportStatus::kContiguousCopy) {
+        EXPECT_EQ(entry.op_type, "MakeContiguousFunction");
+        EXPECT_EQ(entry.count, 1u);
+        EXPECT_EQ(entry.copy_bytes, 6 * sizeof(float));
+        ++copies;
+      }
+      if (entry.reason == reason) ++causes;
+    }
+    EXPECT_EQ(copies, 1);
+    EXPECT_EQ(causes, 1);
+  };
+  feedback.ResetStats();
+  EXPECT_TRUE(t->View({2, 3})->SharesStorageWith(*base));
+  for (const auto &entry : feedback.SnapshotRecords())
+    EXPECT_EQ(entry.copy_bytes, 0u);
+  auto flat = t->Reshape({6});
+  EXPECT_FALSE(flat->SharesStorageWith(*base));
+  test::ExpectTensorFloatEqual(flat, {1, 3, 5, 2, 4, 6});
+  check("incompatible_reshape");
+  feedback.ResetStats();
+  auto leaf = std::make_shared<Tensor>(std::vector<int64_t>{6},
+                                       DataType::kFLOAT32, GetDevice(), true);
+  leaf->View({2, 3})->Backward(t);
+  test::ExpectTensorFloatEqual(leaf->grad(), {1, 3, 5, 2, 4, 6});
+  check("incompatible_view_gradient");
+  feedback.ResetStats();
+  // A named fallback on the materializer must not recursively call itself.
+  feedback.SetFallbackOps({"MulScalarFunction", "MakeContiguousFunction"});
+  EXPECT_TRUE(feedback.AcceptsStridedForward("MakeContiguousFunction",
+                                             GetDevice().type()));
+  test::ExpectTensorFloatEqual(t->Mul(2.0f), {2, 6, 10, 4, 8, 12});
+  check("operator_forced_fallback");
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradForwardTest);

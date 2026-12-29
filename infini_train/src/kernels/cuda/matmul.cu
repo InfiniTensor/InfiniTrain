@@ -1,3 +1,5 @@
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -6,14 +8,19 @@
 #include <vector>
 
 #include <cublas_v2.h>
+#include <cuda_runtime.h>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/stride_feedback.h"
 
+#include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
@@ -24,6 +31,7 @@ struct GemmInput {
   GemmTranspose transpose;
   int leading_dim;
   int64_t batch_stride;
+  bool indexed_batch = false;
 };
 
 GemmTranspose Invert(GemmTranspose transpose) {
@@ -60,6 +68,12 @@ std::optional<GemmInput> DescribeInput(const std::shared_ptr<Tensor> &tensor) {
       batch_stride = strides[i - 1];
     } else if (strides[i - 1] % batch_extent != 0 ||
                strides[i - 1] / batch_extent != batch_stride) {
+      // A [B,T,H,D] -> [B,H,T,D] view still has legal matrix strides,
+      // but the start addresses of its B*H matrices are not equidistant.
+      if (sizes.size() == 4 && tensor->Dtype() == DataType::kFLOAT32) {
+        return GemmInput{tensor, transpose, static_cast<int>(leading_dim), 0,
+                         true};
+      }
       return std::nullopt;
     }
     batch_extent *= sizes[i - 1];
@@ -72,6 +86,13 @@ std::optional<GemmInput> DescribeInput(const std::shared_ptr<Tensor> &tensor) {
 GemmInput PrepareInput(const std::shared_ptr<Tensor> &tensor,
                        const char *phase) {
   if (auto layout = DescribeInput(tensor)) {
+    if (layout->indexed_batch) {
+      utils::StrideFeedback::Instance().Record(
+          "MatmulFunction", phase, Device::DeviceType::kCUDA,
+          utils::StrideSupportStatus::kDirectStrided,
+          "batched_gemm_pointer_table", tensor->Dims(), tensor->Strides(),
+          tensor->StorageOffset());
+    }
     return *layout;
   }
   utils::StrideFeedback::Instance().Record(
@@ -82,6 +103,96 @@ GemmInput PrepareInput(const std::shared_ptr<Tensor> &tensor,
   auto layout = DescribeInput(tensor->Detach()->Contiguous());
   CHECK(layout.has_value()) << "Unsupported CUDA GEMM dimensions";
   return *layout;
+}
+
+// One thread per matrix, with no operand copies or host pointer uploads.
+// DataPtr already includes the view's storage offset. The two batch axes
+// and the last two (matrix) axes are independent, even for transposed RHS.
+__global__ void BuildMatmulPointers(const float *a, const float *b, float *c,
+                                    const void **a_ptrs, const void **b_ptrs,
+                                    void **c_ptrs, int count, int heads,
+                                    int64_t a_batch, int64_t a_head,
+                                    int64_t b_batch, int64_t b_head,
+                                    int64_t c_stride) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) {
+    return;
+  }
+  const int64_t batch = i / heads;
+  const int64_t head = i % heads;
+  a_ptrs[i] = a + batch * a_batch + head * a_head;
+  b_ptrs[i] = b + batch * b_batch + head * b_head;
+  c_ptrs[i] = c + i * c_stride;
+}
+
+void RunMatmul(const GemmInput &a, const GemmInput &b, GemmTranspose trans_a,
+               GemmTranspose trans_b, int64_t m, int64_t n, int64_t k,
+               int64_t batches, const std::shared_ptr<Tensor> &output) {
+  CHECK_LE(batches, std::numeric_limits<int>::max());
+  CHECK_LE(m, std::numeric_limits<int>::max());
+  CHECK_LE(n, std::numeric_limits<int>::max());
+  CHECK_LE(k, std::numeric_limits<int>::max());
+  const auto device = output->GetDevice();
+  // cuBLAS uses one input type for both operands. The autocast boundary
+  // must already have converted mixed inputs before either dispatch path.
+  CHECK(a.tensor->Dtype() == b.tensor->Dtype());
+  CHECK(a.tensor->GetDevice() == device && b.tensor->GetDevice() == device);
+  const GemmParams p{
+      .trans_a = trans_a,
+      .trans_b = trans_b,
+      .m = static_cast<int>(m),
+      .n = static_cast<int>(n),
+      .k = static_cast<int>(k),
+      .A = a.tensor->DataPtr(),
+      .lda = a.leading_dim,
+      .B = b.tensor->DataPtr(),
+      .ldb = b.leading_dim,
+      .C = output->DataPtr(),
+      .ldc = static_cast<int>(m),
+      .batch_count = static_cast<int>(batches),
+      .stride_a = a.batch_stride,
+      .stride_b = b.batch_stride,
+      .stride_c = batches > 1 ? m * n : 0,
+      .input_dtype = b.tensor->Dtype(),
+      .output_dtype = output->Dtype(),
+  };
+  if (!a.indexed_batch && !b.indexed_batch) {
+    Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, p);
+    return;
+  }
+
+  CHECK(a.tensor->Dtype() == DataType::kFLOAT32 &&
+        b.tensor->Dtype() == DataType::kFLOAT32 &&
+        output->Dtype() == DataType::kFLOAT32);
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  auto handle =
+      dynamic_cast<core::cuda::CudaBlasHandle *>(impl->GetBlasHandle(device))
+          ->cublas_handle();
+  cudaStream_t stream;
+  CUBLAS_CHECK(cublasGetStream(handle, &stream));
+  const size_t bytes = static_cast<size_t>(batches) * sizeof(void *);
+  char *table = nullptr;
+  CUDA_CHECK(cudaMallocAsync(&table, 3 * bytes, stream));
+  auto **a_ptrs = reinterpret_cast<const void **>(table);
+  auto **b_ptrs = reinterpret_cast<const void **>(table + bytes);
+  auto **c_ptrs = reinterpret_cast<void **>(table + 2 * bytes);
+  const auto &sa = a.tensor->Strides();
+  const auto &sb = b.tensor->Strides();
+  constexpr int threads = 128;
+  BuildMatmulPointers<<<1 + (p.batch_count - 1) / threads, threads, 0,
+                        stream>>>(
+      static_cast<const float *>(p.A), static_cast<const float *>(p.B),
+      static_cast<float *>(p.C), a_ptrs, b_ptrs, c_ptrs, p.batch_count,
+      static_cast<int>(a.tensor->Dims()[1]), sa[0], sa[1], sb[0], sb[1],
+      p.stride_c);
+  CUDA_CHECK(cudaGetLastError());
+  CUBLAS_CHECK(cublasGemmBatchedEx(
+      handle, trans_a == GemmTranspose::kTranspose ? CUBLAS_OP_T : CUBLAS_OP_N,
+      trans_b == GemmTranspose::kTranspose ? CUBLAS_OP_T : CUBLAS_OP_N, p.m,
+      p.n, p.k, &p.alpha, a_ptrs, CUDA_R_32F, p.lda, b_ptrs, CUDA_R_32F, p.ldb,
+      &p.beta, c_ptrs, CUDA_R_32F, p.ldc, p.batch_count, CUBLAS_COMPUTE_32F,
+      CUBLAS_GEMM_DEFAULT));
+  CUDA_CHECK(cudaFreeAsync(table, stream));
 }
 }  // namespace
 
@@ -114,8 +225,6 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   auto output =
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
-  auto device = input->GetDevice();
-
   // cuBLAS is colmun-major
   // output = input * other --> output.T = other.T * input.T
   // C = A * B ==> output.T[*, n, m] = other.T[*, n, k] * input.T[*, k, m]
@@ -133,28 +242,7 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   }
   const auto a = PrepareInput(other, "forward");
   const auto b = PrepareInput(input, "forward");
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = a.transpose,
-                                        .trans_b = b.transpose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = a.tensor->DataPtr(),
-                                        .lda = a.leading_dim,
-                                        .B = b.tensor->DataPtr(),
-                                        .ldb = b.leading_dim,
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = a.batch_stride,
-                                        .stride_b = b.batch_stride,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  RunMatmul(a, b, a.transpose, b.transpose, n, m, k, bs, output);
 
   return output;
 }
@@ -205,8 +293,6 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
   // read.
 
-  auto device = grad_output->GetDevice();
-
   // cuBLAS is colmun-major
   // grad_input = grad_output * other.T --> grad_input.T = other * grad_output.T
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
@@ -221,28 +307,7 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   }
   const auto a = PrepareInput(other, "backward_input");
   const auto b = PrepareInput(grad_output_promoted, "backward_input");
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = Invert(a.transpose),
-                                        .trans_b = b.transpose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = a.tensor->DataPtr(),
-                                        .lda = a.leading_dim,
-                                        .B = b.tensor->DataPtr(),
-                                        .ldb = b.leading_dim,
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = a.batch_stride,
-                                        .stride_b = b.batch_stride,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  RunMatmul(a, b, Invert(a.transpose), b.transpose, k, m, n, bs, grad_input);
 
   return grad_input;
 }
@@ -292,8 +357,6 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
   // read.
 
-  auto device = grad_output->GetDevice();
-
   // cuBLAS is colmun-major
   // grad_other = input.T * grad_output --> grad_other.T = grad_output.T * input
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
@@ -308,28 +371,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   }
   const auto a = PrepareInput(grad_output_promoted, "backward_other");
   const auto b = PrepareInput(input1, "backward_other");
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = a.transpose,
-                                        .trans_b = Invert(b.transpose),
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = a.tensor->DataPtr(),
-                                        .lda = a.leading_dim,
-                                        .B = b.tensor->DataPtr(),
-                                        .ldb = b.leading_dim,
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = a.batch_stride,
-                                        .stride_b = b.batch_stride,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  RunMatmul(a, b, a.transpose, Invert(b.transpose), n, k, m, bs, grad_other);
 
   return grad_other;
 }

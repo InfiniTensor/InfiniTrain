@@ -220,13 +220,14 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     auto &feedback = utils::StrideFeedback::Instance();
     const bool accepts_strided =
         feedback.AcceptsStridedForward(type_, device.type());
-    const char *fallback_reason =
-        feedback.fallback_mode() != utils::StrideFallbackMode::kNone
-            ? "fallback_mode_enabled"
-            : "op_not_strided_enabled";
     for (auto &t : compute_inputs) {
       if (t && !t->IsContiguous()) {
-        if (accepts_strided) {
+        if (type_ == MakeContiguous::kType) {
+          feedback.Record(type_, "forward", device.type(),
+                          utils::StrideSupportStatus::kContiguousCopy,
+                          "contiguous_output", t->Dims(), t->Strides(),
+                          t->StorageOffset(), t->SizeInBytes());
+        } else if (accepts_strided) {
           feedback.Record(type_, "forward", device.type(),
                           utils::StrideSupportStatus::kDirectStrided,
                           "native_strided_forward", t->Dims(), t->Strides(),
@@ -234,8 +235,8 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         } else {
           feedback.Record(type_, "forward", device.type(),
                           utils::StrideSupportStatus::kMaterializedFallback,
-                          fallback_reason, t->Dims(), t->Strides(),
-                          t->StorageOffset());
+                          feedback.FallbackReason(type_), t->Dims(),
+                          t->Strides(), t->StorageOffset());
           const bool requires_grad = t->requires_grad();
           t = t->Detach()->Contiguous();
           t->set_requires_grad(requires_grad);
@@ -387,13 +388,9 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                       "native_strided_backward", grad_output->Dims(),
                       grad_output->Strides(), grad_output->StorageOffset());
     } else {
-      const char *fallback_reason =
-          feedback.fallback_mode() != utils::StrideFallbackMode::kNone
-              ? "fallback_mode_enabled"
-              : "op_not_strided_enabled";
       feedback.Record(type_, "backward", device.type(),
                       utils::StrideSupportStatus::kMaterializedFallback,
-                      fallback_reason, grad_output->Dims(),
+                      feedback.FallbackReason(type_), grad_output->Dims(),
                       grad_output->Strides(), grad_output->StorageOffset());
       grad_output = grad_output->Detach()->Contiguous();
     }

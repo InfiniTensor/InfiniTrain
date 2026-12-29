@@ -17,6 +17,7 @@ enum class StrideSupportStatus {
   kDirectStrided = 0,
   kMaterializedFallback = 1,
   kLegacyOpFallback = 2,
+  kContiguousCopy = 3,
 };
 
 enum class StrideFallbackMode {
@@ -40,6 +41,8 @@ struct StrideFeedbackRecord {
   std::vector<int64_t> sample_dims;
   std::vector<int64_t> sample_strides;
   size_t sample_offset = 0;
+  // Logical bytes written by explicit contiguous conversions in this group.
+  size_t copy_bytes = 0;
 };
 
 // Centralized, extensible registry and runtime feedback tracker for strided
@@ -64,6 +67,7 @@ class StrideFeedback {
                              Device::DeviceType device_type) const;
   bool AcceptsStridedBackward(const std::string &op_type,
                               Device::DeviceType device_type) const;
+  const char *FallbackReason(const std::string &op_type) const;
 
   // Query whether a zero-copy View operator (e.g., Slice/Transpose/Split)
   // should fall back to its legacy eager copy kernel.
@@ -76,12 +80,14 @@ class StrideFeedback {
   void Record(const std::string &op_type, const std::string &phase,
               Device::DeviceType device_type, StrideSupportStatus status,
               const std::string &reason, const std::vector<int64_t> &dims,
-              const std::vector<int64_t> &strides, size_t storage_offset);
+              const std::vector<int64_t> &strides, size_t storage_offset,
+              size_t copy_bytes = 0);
 
   // Runtime configuration helpers (primarily for tests and CLI diagnostics).
   void SetFallbackMode(StrideFallbackMode mode);
   StrideFallbackMode fallback_mode() const;
   void SetFallbackOps(std::unordered_set<std::string> ops);
+  std::unordered_set<std::string> fallback_ops() const;
   void SetVerboseLogging(bool enabled);
   void SetEnabled(bool enabled);
   bool enabled() const;

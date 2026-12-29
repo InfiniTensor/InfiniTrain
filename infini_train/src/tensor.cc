@@ -31,6 +31,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train {
 PrintOptions &PrintOptions::Get() {
@@ -609,6 +610,10 @@ std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {
   if (ViewStrides(shape)) {
     return View(shape);
   }
+  utils::StrideFeedback::Instance().Record(
+      "Reshape", "forward", GetDevice().type(),
+      utils::StrideSupportStatus::kMaterializedFallback, "incompatible_reshape",
+      Dims(), Strides(), StorageOffset());
   return Contiguous()->View(shape);
 }
 

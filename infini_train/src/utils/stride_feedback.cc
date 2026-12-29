@@ -80,6 +80,8 @@ const char *StrideSupportStatusToString(StrideSupportStatus status) {
       return "materialized_fallback";
     case StrideSupportStatus::kLegacyOpFallback:
       return "legacy_op_fallback";
+    case StrideSupportStatus::kContiguousCopy:
+      return "contiguous_copy";
   }
   return "unknown";
 }
@@ -237,11 +239,15 @@ bool StrideFeedback::IsOpForcedFallbackLocked(
 
 bool StrideFeedback::AcceptsStridedForward(
     const std::string &op_type, Device::DeviceType device_type) const {
+  // Materialization itself must never recursively request materialization,
+  // even if its name appears in the explicit list of fallback operators.
+  if (op_type == autograd::MakeContiguous::kType) {
+    return true;
+  }
   const auto mode = static_cast<StrideFallbackMode>(
       fallback_mode_.load(std::memory_order_relaxed));
   const bool is_view = IsViewFunction(op_type);
-  if (mode == StrideFallbackMode::kAll &&
-      op_type != autograd::MakeContiguous::kType) {
+  if (mode == StrideFallbackMode::kAll) {
     return false;
   }
   if (mode == StrideFallbackMode::kOpsOnly && !is_view) {
@@ -288,11 +294,25 @@ bool StrideFeedback::ShouldUseLegacyViewOp(
   return IsOpForcedFallbackLocked(op_type);
 }
 
-void StrideFeedback::Record(
-    const std::string &op_type, const std::string &phase,
-    Device::DeviceType device_type, StrideSupportStatus status,
-    const std::string &reason, const std::vector<int64_t> &dims,
-    const std::vector<int64_t> &strides, size_t storage_offset) {
+const char *StrideFeedback::FallbackReason(const std::string &op_type) const {
+  const auto mode = fallback_mode();
+  if (mode == StrideFallbackMode::kAll ||
+      (mode == StrideFallbackMode::kOpsOnly && !IsViewFunction(op_type))) {
+    return "fallback_mode_enabled";
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  return IsOpForcedFallbackLocked(op_type) ? "operator_forced_fallback"
+                                           : "op_not_strided_enabled";
+}
+
+void StrideFeedback::Record(const std::string &op_type,
+                            const std::string &phase,
+                            Device::DeviceType device_type,
+                            StrideSupportStatus status,
+                            const std::string &reason,
+                            const std::vector<int64_t> &dims,
+                            const std::vector<int64_t> &strides,
+                            size_t storage_offset, size_t copy_bytes) {
   if (!enabled_.load(std::memory_order_relaxed)) {
     return;
   }
@@ -305,7 +325,8 @@ void StrideFeedback::Record(
         " status=" + StrideSupportStatusToString(status) + " reason=" + reason +
         " dims=" + FormatInt64Vec(dims) +
         " strides=" + FormatInt64Vec(strides) +
-        " offset=" + std::to_string(storage_offset);
+        " offset=" + std::to_string(storage_offset) +
+        (copy_bytes ? " copy_bytes=" + std::to_string(copy_bytes) : "");
     if (verbose) {
       LOG(INFO) << msg;
     } else {
@@ -328,6 +349,7 @@ void StrideFeedback::Record(
     entry.sample_offset = storage_offset;
   }
   ++entry.count;
+  entry.copy_bytes += copy_bytes;
 }
 
 void StrideFeedback::SetFallbackMode(StrideFallbackMode mode) {
@@ -342,6 +364,11 @@ StrideFallbackMode StrideFeedback::fallback_mode() const {
 void StrideFeedback::SetFallbackOps(std::unordered_set<std::string> ops) {
   std::lock_guard<std::mutex> lock(mutex_);
   fallback_ops_ = std::move(ops);
+}
+
+std::unordered_set<std::string> StrideFeedback::fallback_ops() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return fallback_ops_;
 }
 
 void StrideFeedback::SetVerboseLogging(bool enabled) {
@@ -397,7 +424,11 @@ std::string StrideFeedback::FormatSummary() const {
         << " count=" << rec.count << " reason=" << rec.reason
         << " sample_dims=" << FormatInt64Vec(rec.sample_dims)
         << " sample_strides=" << FormatInt64Vec(rec.sample_strides)
-        << " sample_offset=" << rec.sample_offset << "\n";
+        << " sample_offset=" << rec.sample_offset;
+    if (rec.status == StrideSupportStatus::kContiguousCopy) {
+      oss << " copy_bytes=" << rec.copy_bytes;
+    }
+    oss << "\n";
   }
   return oss.str();
 }

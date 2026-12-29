@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <numeric>
@@ -18,6 +19,7 @@
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -299,6 +301,94 @@ TEST_P(TensorOpTest, MatmulAcceptsTransposedOperandsAndBackpropagates) {
   result->Backward(gradient);
   test::ExpectTensorFloatEqual(left->grad(), {1, 1, 1, 1, 5, 5});
   test::ExpectTensorFloatEqual(right->grad(), {3, 7, 11, 3, 7, 11});
+}
+
+TEST_P(TensorOpTest, MatmulReadsNonuniformBatchStrides) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA pointer-batched matrix multiplication";
+  }
+  auto &feedback = utils::StrideFeedback::Instance();
+  const bool native =
+      feedback.enabled() &&
+      feedback.AcceptsStridedForward(autograd::Matmul::kType, device.type()) &&
+      feedback.AcceptsStridedBackward(autograd::Matmul::kType, device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("TransposeFunction", device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("SliceFunction", device.type());
+  using Ptr = std::shared_ptr<Tensor>;
+  auto make = [&](const std::vector<int64_t> &dims, int64_t offset = 0) {
+    const int64_t count = std::accumulate(dims.begin(), dims.end(), int64_t{1},
+                                          std::multiplies<int64_t>());
+    // Exactly representable integers keep the comparison independent of
+    // the reduction order chosen by cuBLAS for these small inner dimensions.
+    std::vector<float> values(count + offset);
+    for (int64_t i = 0; i < count + offset; ++i) {
+      values[i] = static_cast<float>(1 + i % 17);
+    }
+    auto base = std::make_shared<Tensor>(values.data(),
+                                         std::vector<int64_t>{count + offset},
+                                         DataType::kFLOAT32, device);
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    return base->Narrow(0, offset, count)->View(dims);
+  };
+  auto run = [](const Ptr &left, const Ptr &right, const Ptr &dy) {
+    auto x = left->Detach()->RequiresGrad();
+    auto y = right->Detach()->RequiresGrad();
+    auto z = x->Matmul(y);
+    z->Backward(dy);
+    return std::vector<Ptr>{z, x->grad(), y->grad()};
+  };
+  auto check = [&](const Ptr &left, const Ptr &right, const Ptr &dy,
+                   size_t indexed_operands, size_t fallback_operands) {
+    const auto dense =
+        run(left->Contiguous(), right->Contiguous(), dy->Contiguous());
+    feedback.ResetStats();
+    const auto actual = run(left, right, dy);
+    if (native) {
+      size_t indexed = 0, fallback = 0;
+      for (const auto &event : feedback.SnapshotRecords()) {
+        if (event.op_type != autograd::Matmul::kType) {
+          continue;
+        }
+        if (event.reason == "batched_gemm_pointer_table") {
+          indexed += event.count;
+        }
+        if (event.reason == "unsupported_gemm_layout") {
+          fallback += event.count;
+        }
+      }
+      EXPECT_EQ(indexed, indexed_operands);
+      EXPECT_EQ(fallback, fallback_operands);
+    }
+    for (size_t i = 0; i < actual.size(); ++i) {
+      ASSERT_TRUE(actual[i] && dense[i]);
+      ASSERT_EQ(actual[i]->Dims(), dense[i]->Dims());
+      const auto x = actual[i]->To(Device());
+      const auto y = dense[i]->To(Device());
+      core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+      const auto *a = static_cast<const float *>(x.DataPtr());
+      const auto *b = static_cast<const float *>(y.DataPtr());
+      EXPECT_TRUE(std::equal(a, a + x.NumElements(), b)) << "Result " << i;
+    }
+  };
+
+  // Reproduce both attention products and the upstream gradient layout.
+  const auto q = make({80, 64, 4, 128})->Transpose(1, 2);
+  const auto v = make({80, 4, 64, 128});
+  const auto scores = make({80, 4, 64, 64});
+  if (native) {
+    EXPECT_EQ(q->Strides(), (std::vector<int64_t>{32768, 128, 512, 1}));
+  }
+  check(q, v->Transpose(2, 3), scores, 2, 0);
+  check(scores, v, q, 2, 0);
+
+  // Independent nonzero offsets on both operands and the gradient.
+  check(make({2, 5, 3, 7}, 1)->Transpose(1, 2),
+        make({2, 4, 3, 7}, 2)->Transpose(1, 2)->Transpose(2, 3),
+        make({2, 5, 3, 4}, 3)->Transpose(1, 2), 6, 0);
+  // A column step of two cannot be expressed by changing the matrix base.
+  check(make({2, 3, 5, 14})->Slice(3, 0, 14, 2), make({2, 3, 7, 4}),
+        make({2, 3, 5, 4}), 0, 2);
 }
 
 TEST_P(TensorOpTest, MulReadsStridedInputsAndReducesBroadcastGradient) {
@@ -596,16 +686,20 @@ TEST_P(TensorOpTest, ContiguousVectorizedAndTypedLayouts) {
 TEST_P(TensorOpTest, StrideFeedbackTracksDirectAndFallbackModes) {
   struct FeedbackGuard {
     utils::StrideFallbackMode prev_mode;
-    explicit FeedbackGuard(utils::StrideFallbackMode mode) : prev_mode(mode) {}
+    std::unordered_set<std::string> prev_ops;
+    bool was_enabled;
     ~FeedbackGuard() {
       auto &fb = utils::StrideFeedback::Instance();
       fb.SetFallbackMode(prev_mode);
-      fb.SetFallbackOps({});
+      fb.SetFallbackOps(std::move(prev_ops));
+      fb.SetEnabled(was_enabled);
     }
   };
 
   auto &feedback = utils::StrideFeedback::Instance();
-  FeedbackGuard guard(feedback.fallback_mode());
+  FeedbackGuard guard{feedback.fallback_mode(), feedback.fallback_ops(),
+                      feedback.enabled()};
+  feedback.SetEnabled(true);
   feedback.SetFallbackMode(utils::StrideFallbackMode::kNone);
   feedback.SetFallbackOps({});
   feedback.ResetStats();
