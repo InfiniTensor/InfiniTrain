@@ -135,6 +135,38 @@ TEST_P(AutogradElementwiseBackwardTest, AddBackward) {
   EXPECT_NE(grad_inputs[0]->DataPtr(), grad_inputs[1]->DataPtr());
 }
 
+TEST_P(AutogradElementwiseBackwardTest, BroadcastBiasGradientInRowOrder) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Checks the CUDA reduction order";
+  }
+  // Both aligned and odd widths must reduce the same way across CUDA blocks.
+  for (const int64_t width : {128, 129}) {
+    const std::vector<int64_t> dims{4, 64, width};
+    std::vector<float> values(256 * width);
+    std::vector<float> sums(width, 0.0f);
+    for (int64_t i = 0; i < 256 * width; ++i) {
+      values[i] = static_cast<float>((i * 17) % 31 - 13) / 23.0f;
+      sums[i % width] += values[i];
+    }
+    auto a =
+        std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice(), true);
+    auto b = std::make_shared<Tensor>(std::vector<int64_t>{width},
+                                      DataType::kFLOAT32, GetDevice(), true);
+    a->Fill(0.0f);
+    b->Fill(0.0f);
+    auto grad = std::make_shared<Tensor>(values.data(), dims,
+                                         DataType::kFLOAT32, GetDevice());
+    for (int repeat = 0; repeat < 3; ++repeat) {
+      auto add = std::make_shared<autograd::Add>();
+      auto output = add->Apply({a, b});
+      auto gradients = add->Backward({grad});
+      ASSERT_EQ(gradients.size(), 2);
+      test::ExpectTensorNear(gradients[0], values, 0.0f);
+      test::ExpectTensorNear(gradients[1], sums, 0.0f);
+    }
+  }
+}
+
 TEST_P(AutogradElementwiseBackwardTest, SubBackward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);
@@ -251,6 +283,44 @@ TEST_P(AutogradElementwiseBackwardTest,
   EXPECT_EQ(grad_inputs.size(), 2);
   EXPECT_EQ(grad_inputs[0]->Dims(), (std::vector<int64_t>{512, 8192}));
   EXPECT_EQ(grad_inputs[1]->Dims(), (std::vector<int64_t>{8192}));
+  if (GetDevice().type() == Device::DeviceType::kCUDA) {
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(grad_inputs[1]->To(DataType::kFLOAT32)),
+        1024.0f, 0.0f);
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, BFloat16RowScaleAccumulatesInFloat) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Checks the CUDA reduction order";
+  }
+  for (const int64_t rows : {1, 3}) {
+    const std::vector<int64_t> dims{rows, 1040};
+    auto a =
+        std::make_shared<Tensor>(dims, DataType::kBFLOAT16, GetDevice(), true);
+    auto b = std::make_shared<Tensor>(std::vector<int64_t>{rows, 1},
+                                      DataType::kBFLOAT16, GetDevice(), true);
+    a->Fill(1.0f);
+    b->Fill(2.0f);
+    std::vector<float> values(rows * 1040, 1.0f);
+    for (int64_t row = 0; row < rows; ++row) {
+      // A large first term makes early BF16 rounding lose small contributions.
+      values[row * 1040] = 4096.0f * static_cast<float>(row + 1);
+    }
+    auto fp32 = std::make_shared<Tensor>(values.data(), dims,
+                                         DataType::kFLOAT32, GetDevice());
+    auto grad = std::make_shared<Tensor>(fp32->To(DataType::kBFLOAT16));
+    auto mul = std::make_shared<autograd::Mul>();
+    auto output = mul->Apply({a, b});
+    auto gradients = mul->Backward({grad});
+    ASSERT_EQ(gradients.size(), 2);
+    // 4096, 8192 or 12288 plus 1039, rounded to BF16 only once.
+    std::vector<float> expected{5120.0f, 9216.0f, 13312.0f};
+    expected.resize(rows);
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(gradients[1]->To(DataType::kFLOAT32)),
+        expected, 0.0f);
+  }
 }
 
 TEST_P(AutogradElementwiseBackwardTest, DivBackward) {

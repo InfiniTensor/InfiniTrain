@@ -1,6 +1,11 @@
+#include <cstdint>
 #include <memory>
+#include <type_traits>
+
+#include <cub/device/device_radix_sort.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -77,24 +82,34 @@ std::shared_ptr<Tensor> EmbeddingForward(
   return output;
 }
 
+__global__ void InitPositions(int *positions, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    positions[i] = i;
+  }
+}
+
 template <typename T>
-__global__ void EmbeddingBackwardKernel(const int64_t *input_ptr,
-                                        const T *grad_output_ptr,
-                                        T *grad_weight_ptr, int num_tokens,
-                                        int embedding_dim, int vocab_size) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= num_tokens) {
+__global__ void EmbeddingBackwardKernel(const int64_t *ids,
+                                        const int *positions,
+                                        const T *grad_output, T *grad_weight,
+                                        int num_tokens, int64_t embedding_dim,
+                                        int64_t vocab_size) {
+  // Stable sorting leaves equal IDs in input order. Only the first block
+  // in each run owns the row, so even repeated tokens need no atomics.
+  const int first = blockIdx.x;
+  const int64_t id = ids[first];
+  if (id < 0 || id >= vocab_size || (first > 0 && ids[first - 1] == id)) {
     return;
   }
-
-  int token_id = static_cast<int>(input_ptr[idx]);
-  if (token_id < 0 || token_id >= vocab_size) {
-    return;
-  }
-
-  for (int j = 0; j < embedding_dim; ++j) {
-    atomicAdd(&grad_weight_ptr[token_id * embedding_dim + j],
-              grad_output_ptr[idx * embedding_dim + j]);
+  using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
+  for (int64_t col = threadIdx.x; col < embedding_dim; col += blockDim.x) {
+    Acc sum = 0;
+    for (int i = first; i < num_tokens && ids[i] == id; ++i) {
+      sum += common::cuda::Cast<Acc>(
+          grad_output[positions[i] * embedding_dim + col]);
+    }
+    grad_weight[id * embedding_dim + col] = common::cuda::Cast<T>(sum);
   }
 }
 
@@ -122,19 +137,36 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   auto dtype = grad_output->Dtype();
   auto grad_weight =
       std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
-  const int num_tokens = input->NumElements();
-  const int threads_per_block = 256;
-  const int num_blocks =
-      (num_tokens + threads_per_block - 1) / threads_per_block;
-
+  grad_weight->Fill(0.0);
+  if (input->NumElements() == 0 || embedding_dim == 0) {
+    return grad_weight;
+  }
+  CHECK_LE(input->NumElements(), static_cast<size_t>(INT32_MAX));
+  const int num_tokens = static_cast<int>(input->NumElements());
+  constexpr int kBlock = 256;
+  const std::vector<int64_t> shape{num_tokens};
+  Tensor positions(shape, DataType::kINT32, device);
+  Tensor sorted_positions(shape, DataType::kINT32, device);
+  Tensor sorted_ids(shape, DataType::kINT64, device);
+  auto *indices = static_cast<int *>(positions.DataPtr());
+  auto *order = static_cast<int *>(sorted_positions.DataPtr());
+  auto *ids = static_cast<int64_t *>(sorted_ids.DataPtr());
+  InitPositions<<<1 + (num_tokens - 1) / kBlock, kBlock, 0, cuda_stream>>>(
+      indices, num_tokens);
+  size_t bytes = 0;
+  auto sort_pairs = [&](void *storage) {
+    return cub::DeviceRadixSort::SortPairs(
+        storage, bytes, static_cast<const int64_t *>(input->DataPtr()), ids,
+        indices, order, num_tokens, 0, sizeof(int64_t) * 8, cuda_stream);
+  };
+  CUDA_CHECK(sort_pairs(nullptr));
+  Tensor workspace({static_cast<int64_t>(bytes)}, DataType::kUINT8, device);
+  CUDA_CHECK(sort_pairs(workspace.DataPtr()));
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_weight->Fill(0.0);
-        EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                  cuda_stream>>>(
-            static_cast<const int64_t *>(input->DataPtr()),
-            static_cast<const T *>(grad_output->DataPtr()),
+        EmbeddingBackwardKernel<<<num_tokens, kBlock, 0, cuda_stream>>>(
+            ids, order, static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_weight->DataPtr()), num_tokens, embedding_dim,
             vocab_size);
       },

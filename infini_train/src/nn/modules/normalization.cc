@@ -46,8 +46,8 @@ void LayerNorm::ResetParameters() {
   init::Zeros(parameters_[kParamBiasName]);
 }
 
-RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
-    : CloneableModule(kType), eps_(eps) {
+RMSNorm::RMSNorm(int64_t dim, float eps, Device device, bool use_fused_cuda)
+    : CloneableModule(kType), eps_(eps), use_fused_cuda_(use_fused_cuda) {
   parameters_[kParamWeightName] =
       std::make_shared<Tensor>(std::vector<int64_t>{dim}, DataType::kFLOAT32,
                                device)
@@ -61,9 +61,10 @@ RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
 std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
   const auto device = x.at(0)->GetDevice().type();
-  if (device == Device::DeviceType::kPrivateUse1 &&
-      (!Dispatcher::Instance().HasKernel({device, "RMSNormForward"}) ||
-       !Dispatcher::Instance().HasKernel({device, "RMSNormBackward"}))) {
+  if ((device == Device::DeviceType::kCUDA && !use_fused_cuda_) ||
+      (device == Device::DeviceType::kPrivateUse1 &&
+       (!Dispatcher::Instance().HasKernel({device, "RMSNormForward"}) ||
+        !Dispatcher::Instance().HasKernel({device, "RMSNormBackward"})))) {
     auto norm =
         x[0] * function::Rsqrt(
                    function::Mean(function::Pow(x[0], 2), -1, true) + eps_);

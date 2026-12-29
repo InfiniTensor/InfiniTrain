@@ -976,130 +976,47 @@ void BinaryBackwardBhistLaunch(FuncA fn_a, FuncB fn_b, T *outA, T *outB,
   CUDA_CHECK(cudaFreeAsync(work, stream));
 }
 
-// Specialized low-contention FP32 broadcast backward kernels supporting both
-// homogeneous (TA=float) and mixed-precision (TA=nv_bfloat16) inputs without
-// materializing a temporary float cast of input_a.
-template <typename TA, typename FuncA, typename FuncB>
-__global__ void BinaryBackwardFloat2DOuterBcastKernel(
-    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
-    FuncB fn_b, int64_t outer, int64_t inner, int64_t a_rs0, int64_t a_rs1,
-    int64_t b_rs1, const float *__restrict__ grad_output,
-    const TA *__restrict__ input_a, const float *__restrict__ input_b) {
+// Assign each broadcast gradient to one thread (column) or block (row).
+// Accumulate in FP32 and round once, independent of block scheduling.
+template <typename TA, typename T, typename FuncA, typename FuncB>
+__global__ void BinaryBackward2DOuterBcastKernel(
+    T *__restrict__ output_a, T *__restrict__ output_b, FuncA fn_a, FuncB fn_b,
+    int64_t outer, int64_t inner, int64_t a_rs0, int64_t a_rs1, int64_t b_rs1,
+    const T *__restrict__ grad_output, const TA *__restrict__ input_a,
+    const T *__restrict__ input_b) {
   const int64_t col =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (col >= inner) {
     return;
   }
-  const float b_val = input_b ? input_b[col * b_rs1] : 0.0f;
+  const float b_val =
+      input_b ? common::cuda::Cast<float>(input_b[col * b_rs1]) : 0.0f;
   float acc = 0.0f;
-  for (int64_t r = blockIdx.y; r < outer; r += gridDim.y) {
+  for (int64_t r = 0; r < outer; ++r) {
     const int64_t idx = r * inner + col;
     const float a_val =
         input_a ? common::cuda::Cast<float>(input_a[r * a_rs0 + col * a_rs1])
                 : 0.0f;
-    const float g = grad_output[idx];
-    output_a[idx] = g * fn_a(a_val, b_val);
+    const float g = common::cuda::Cast<float>(grad_output[idx]);
+    output_a[idx] = common::cuda::Cast<T>(g * fn_a(a_val, b_val));
     acc += g * fn_b(a_val, b_val);
   }
-  if (gridDim.y == 1) {
-    output_b[col] = acc;
-  } else {
-    atomicAdd(&output_b[col], acc);
-  }
+  output_b[col] = common::cuda::Cast<T>(acc);
 }
 
-template <typename FuncA, typename FuncB>
-__global__ void BinaryBackwardFloat2DOuterBcastVec4Kernel(
-    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
-    FuncB fn_b, int64_t outer, int64_t inner_vecs,
-    const float *__restrict__ grad_output, const float *__restrict__ input_a,
-    const float *__restrict__ input_b) {
-  const int64_t col_vec =
-      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (col_vec >= inner_vecs) {
-    return;
-  }
-  const auto *go4 = reinterpret_cast<const float4 *>(grad_output);
-  const auto *a4 = reinterpret_cast<const float4 *>(input_a);
-  const auto *b4 = reinterpret_cast<const float4 *>(input_b);
-  auto *out_a4 = reinterpret_cast<float4 *>(output_a);
-
-  const float4 bv = input_b ? b4[col_vec] : make_float4(0.f, 0.f, 0.f, 0.f);
-  const int64_t rows_per_block = (outer + gridDim.y - 1) / gridDim.y;
-  const int64_t r_begin = static_cast<int64_t>(blockIdx.y) * rows_per_block;
-  const int64_t r_end = min(r_begin + rows_per_block, outer);
-
-  float acc0 = 0.0f;
-  float acc1 = 0.0f;
-  float acc2 = 0.0f;
-  float acc3 = 0.0f;
-  for (int64_t r = r_begin; r < r_end; ++r) {
-    const int64_t vidx = r * inner_vecs + col_vec;
-    const float4 av = input_a ? a4[vidx] : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 gv = go4[vidx];
-    out_a4[vidx] =
-        make_float4(gv.x * fn_a(av.x, bv.x), gv.y * fn_a(av.y, bv.y),
-                    gv.z * fn_a(av.z, bv.z), gv.w * fn_a(av.w, bv.w));
-    acc0 += gv.x * fn_b(av.x, bv.x);
-    acc1 += gv.y * fn_b(av.y, bv.y);
-    acc2 += gv.z * fn_b(av.z, bv.z);
-    acc3 += gv.w * fn_b(av.w, bv.w);
-  }
-  const int64_t col = col_vec * 4;
-  if (gridDim.y == 1) {
-    reinterpret_cast<float4 *>(output_b)[col_vec] =
-        make_float4(acc0, acc1, acc2, acc3);
-  } else {
-    atomicAdd(&output_b[col], acc0);
-    atomicAdd(&output_b[col + 1], acc1);
-    atomicAdd(&output_b[col + 2], acc2);
-    atomicAdd(&output_b[col + 3], acc3);
-  }
-}
-
-template <int BLOCK_SIZE, typename FuncA, typename FuncB>
-__global__ void BinaryBackwardFloat2DInnerBcastVec4Kernel(
-    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
-    FuncB fn_b, int64_t inner_vecs, int64_t b_rs0,
-    const float *__restrict__ grad_output, const float *__restrict__ input_a,
-    const float *__restrict__ input_b) {
+template <int BLOCK_SIZE, typename TA, typename T, typename FuncA,
+          typename FuncB>
+__global__ void BinaryBackward2DInnerBcastKernel(
+    T *__restrict__ output_a, T *__restrict__ output_b, FuncA fn_a, FuncB fn_b,
+    int64_t inner, int64_t a_rs0, int64_t a_rs1, int64_t b_rs0,
+    const T *__restrict__ grad_output, const TA *__restrict__ input_a,
+    const T *__restrict__ input_b) {
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
 
   const int64_t row = blockIdx.x;
-  const float bv = input_b ? input_b[row * b_rs0] : 0.0f;
-  const int64_t row_base_vec = row * inner_vecs;
-  const auto *go4 = reinterpret_cast<const float4 *>(grad_output);
-  const auto *a4 = reinterpret_cast<const float4 *>(input_a);
-  auto *out_a4 = reinterpret_cast<float4 *>(output_a);
-
-  float acc = 0.0f;
-  for (int64_t cv = threadIdx.x; cv < inner_vecs; cv += BLOCK_SIZE) {
-    const int64_t vidx = row_base_vec + cv;
-    const float4 av = input_a ? a4[vidx] : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 gv = go4[vidx];
-    out_a4[vidx] = make_float4(gv.x * fn_a(av.x, bv), gv.y * fn_a(av.y, bv),
-                               gv.z * fn_a(av.z, bv), gv.w * fn_a(av.w, bv));
-    acc += gv.x * fn_b(av.x, bv) + gv.y * fn_b(av.y, bv) +
-           gv.z * fn_b(av.z, bv) + gv.w * fn_b(av.w, bv);
-  }
-  const float total = BlockReduce(temp_storage).Sum(acc);
-  if (threadIdx.x == 0) {
-    output_b[row] = total;
-  }
-}
-
-template <int BLOCK_SIZE, typename TA, typename FuncA, typename FuncB>
-__global__ void BinaryBackwardFloat2DInnerBcastKernel(
-    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
-    FuncB fn_b, int64_t inner, int64_t a_rs0, int64_t a_rs1, int64_t b_rs0,
-    const float *__restrict__ grad_output, const TA *__restrict__ input_a,
-    const float *__restrict__ input_b) {
-  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
-
-  const int64_t row = blockIdx.x;
-  const float b_val = input_b ? input_b[row * b_rs0] : 0.0f;
+  const float b_val =
+      input_b ? common::cuda::Cast<float>(input_b[row * b_rs0]) : 0.0f;
   const int64_t row_base = row * inner;
   const int64_t a_row_base = row * a_rs0;
 
@@ -1109,13 +1026,13 @@ __global__ void BinaryBackwardFloat2DInnerBcastKernel(
     const float a_val =
         input_a ? common::cuda::Cast<float>(input_a[a_row_base + col * a_rs1])
                 : 0.0f;
-    const float g = grad_output[idx];
-    output_a[idx] = g * fn_a(a_val, b_val);
+    const float g = common::cuda::Cast<float>(grad_output[idx]);
+    output_a[idx] = common::cuda::Cast<T>(g * fn_a(a_val, b_val));
     acc += g * fn_b(a_val, b_val);
   }
   const float total = BlockReduce(temp_storage).Sum(acc);
   if (threadIdx.x == 0) {
-    output_b[row] = total;
+    output_b[row] = common::cuda::Cast<T>(total);
   }
 }
 
@@ -1511,6 +1428,47 @@ void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
   }
 }
 
+template <typename TA, typename T, typename FuncA, typename FuncB>
+bool TryLaunchBackward2DBroadcast(FuncA fun_a, FuncB fun_b, T *output_a,
+                                  T *output_b, const T *grad_output,
+                                  const TA *input_a, const T *input_b,
+                                  const BroadcastMeta &meta,
+                                  cudaStream_t stream) {
+  // A single remaining row (e.g. one token assigned to an expert)
+  // loses its leading unit dimension when the broadcast axes coalesce.
+  if (meta.ndim == 1 && meta.b_shape[0] == 1) {
+    constexpr int kBlock = 256;
+    BinaryBackward2DInnerBcastKernel<kBlock><<<1, kBlock, 0, stream>>>(
+        output_a, output_b, fun_a, fun_b, meta.out_shape[0], 0,
+        meta.a_read_strides[0], 0, grad_output, input_a, input_b);
+    return true;
+  }
+  if (meta.ndim != 2) {
+    return false;
+  }
+  const int64_t rows = meta.out_shape[0];
+  const int64_t cols = meta.out_shape[1];
+  if (meta.b_shape[0] == 1 && meta.b_shape[1] == cols) {
+    constexpr int kBlock = 128;
+    BinaryBackward2DOuterBcastKernel<<<(cols + kBlock - 1) / kBlock, kBlock, 0,
+                                       stream>>>(
+        output_a, output_b, fun_a, fun_b, rows, cols, meta.a_read_strides[0],
+        meta.a_read_strides[1], meta.b_read_strides[1], grad_output, input_a,
+        input_b);
+    return true;
+  }
+  if (meta.b_shape[0] == rows && meta.b_shape[1] == 1 &&
+      rows <= std::numeric_limits<int32_t>::max()) {
+    constexpr int kBlock = 256;
+    BinaryBackward2DInnerBcastKernel<kBlock><<<rows, kBlock, 0, stream>>>(
+        output_a, output_b, fun_a, fun_b, cols, meta.a_read_strides[0],
+        meta.a_read_strides[1], meta.b_read_strides[0], grad_output, input_a,
+        input_b);
+    return true;
+  }
+  return false;
+}
+
 template <typename TA, typename FuncA, typename FuncB>
 void LaunchBackwardFloatBroadcast(FuncA fun_a, FuncB fun_b, float *output_a_ptr,
                                   float *output_b_ptr,
@@ -1521,72 +1479,9 @@ void LaunchBackwardFloatBroadcast(FuncA fun_a, FuncB fun_b, float *output_a_ptr,
                                   size_t num_elements, cudaStream_t stream,
                                   int64_t input_a_storage_offset = 0) {
   if (a_matches_out) {
-    if (meta.ndim == 2 && meta.b_shape[0] == 1 &&
-        meta.b_shape[1] == meta.out_shape[1]) {
-      const int64_t outer = meta.out_shape[0];
-      const int64_t inner = meta.out_shape[1];
-      if constexpr (std::is_same_v<TA, float>) {
-        if ((inner % 4) == 0 && meta.a_read_strides[1] == 1 &&
-            meta.a_read_strides[0] == inner && meta.b_read_strides[1] == 1 &&
-            reinterpret_cast<uintptr_t>(output_a_ptr) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(output_b_ptr) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(grad_output_ptr) % 16 == 0 &&
-            (!input_a_ptr ||
-             reinterpret_cast<uintptr_t>(input_a_ptr) % 16 == 0) &&
-            (!input_b_ptr ||
-             reinterpret_cast<uintptr_t>(input_b_ptr) % 16 == 0)) {
-          const int64_t inner_vecs = inner / 4;
-          constexpr int kBlock = 128;
-          const int grid_x =
-              static_cast<int>((inner_vecs + kBlock - 1) / kBlock);
-          const int64_t rows_per_cta = (outer >= 1024) ? 64 : 16;
-          const int grid_y = static_cast<int>(std::max<int64_t>(
-              1, std::min<int64_t>((outer + rows_per_cta - 1) / rows_per_cta,
-                                   64)));
-          BinaryBackwardFloat2DOuterBcastVec4Kernel<<<dim3(grid_x, grid_y),
-                                                      kBlock, 0, stream>>>(
-              output_a_ptr, output_b_ptr, fun_a, fun_b, outer, inner_vecs,
-              grad_output_ptr, input_a_ptr, input_b_ptr);
-          return;
-        }
-      }
-      constexpr int kBlock = 256;
-      const int grid_x = static_cast<int>((inner + kBlock - 1) / kBlock);
-      const int grid_y = static_cast<int>(
-          std::max<int64_t>(1, std::min<int64_t>((outer + 63) / 64, 64)));
-      BinaryBackwardFloat2DOuterBcastKernel<TA>
-          <<<dim3(grid_x, grid_y), kBlock, 0, stream>>>(
-              output_a_ptr, output_b_ptr, fun_a, fun_b, outer, inner,
-              meta.a_read_strides[0], meta.a_read_strides[1],
-              meta.b_read_strides[1], grad_output_ptr, input_a_ptr,
-              input_b_ptr);
-      return;
-    }
-    if (meta.ndim == 2 && meta.b_shape[0] == meta.out_shape[0] &&
-        meta.b_shape[1] == 1 && meta.out_shape[0] <= 65535) {
-      constexpr int kBlock = 256;
-      if constexpr (std::is_same_v<TA, float>) {
-        const int64_t inner = meta.out_shape[1];
-        if ((inner % 4) == 0 && meta.a_read_strides[1] == 1 &&
-            meta.a_read_strides[0] == inner &&
-            reinterpret_cast<uintptr_t>(output_a_ptr) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(grad_output_ptr) % 16 == 0 &&
-            (!input_a_ptr ||
-             reinterpret_cast<uintptr_t>(input_a_ptr) % 16 == 0)) {
-          BinaryBackwardFloat2DInnerBcastVec4Kernel<kBlock>
-              <<<static_cast<unsigned int>(meta.out_shape[0]), kBlock, 0,
-                 stream>>>(output_a_ptr, output_b_ptr, fun_a, fun_b, inner / 4,
-                           meta.b_read_strides[0], grad_output_ptr, input_a_ptr,
-                           input_b_ptr);
-          return;
-        }
-      }
-      BinaryBackwardFloat2DInnerBcastKernel<kBlock, TA>
-          <<<static_cast<unsigned int>(meta.out_shape[0]), kBlock, 0, stream>>>(
-              output_a_ptr, output_b_ptr, fun_a, fun_b, meta.out_shape[1],
-              meta.a_read_strides[0], meta.a_read_strides[1],
-              meta.b_read_strides[0], grad_output_ptr, input_a_ptr,
-              input_b_ptr);
+    if (TryLaunchBackward2DBroadcast(fun_a, fun_b, output_a_ptr, output_b_ptr,
+                                     grad_output_ptr, input_a_ptr, input_b_ptr,
+                                     meta, stream)) {
       return;
     }
     if (meta.ndim == 4 && meta.b_shape[0] == 1 && meta.b_shape[2] == 1 &&
@@ -1838,6 +1733,14 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
         meta, ShapesEqual(a_dims, out_dims), num_elements, stream);
   } else if constexpr (std::is_same_v<T, __half> ||
                        std::is_same_v<T, __nv_bfloat16>) {
+    if (ShapesEqual(a_dims, out_dims) &&
+        TryLaunchBackward2DBroadcast(
+            fun_a, fun_b, output_a_ptr, output_b_ptr, grad_output_ptr,
+            input_a ? static_cast<const T *>(input_a->DataPtr()) : nullptr,
+            input_b ? static_cast<const T *>(input_b->DataPtr()) : nullptr,
+            meta, stream)) {
+      return;
+    }
     // Dynamically choose the most efficient bf16/half strategy based on
     // uncoalesced right-aligned b_shape.
     std::vector<int64_t> b_shape(out_dims.size(), 1);

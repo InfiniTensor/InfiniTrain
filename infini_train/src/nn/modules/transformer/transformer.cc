@@ -37,6 +37,14 @@
 
 namespace infini_train::nn {
 namespace {
+// Small changes in the rounding of RMSNorm can change the top-k experts.
+// Preserve the individual operations and gradient edges for routed models.
+std::shared_ptr<RMSNorm> MakeRMSNorm(const TransformerConfig &config) {
+  return std::make_shared<RMSNorm>(
+      config.n_embd, config.norm_eps, Device(),
+      /*use_fused_cuda=*/config.ffn_type != FFNType::kMoE);
+}
+
 std::vector<std::shared_ptr<Tensor>> RunTransformerLayers(
     const std::shared_ptr<nn::ModuleList> &layers, size_t start, size_t end,
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
@@ -168,10 +176,8 @@ TransformerLayer::TransformerLayer(const nn::TransformerConfig &config)
           std::make_shared<nn::LayerNorm>(std::vector<int64_t>{config.n_embd});
       break;
     case NormType::kRMSNorm:
-      modules_[kLn1LayerName] =
-          std::make_shared<RMSNorm>(config.n_embd, config.norm_eps);
-      modules_[kLn2LayerName] =
-          std::make_shared<RMSNorm>(config.n_embd, config.norm_eps);
+      modules_[kLn1LayerName] = MakeRMSNorm(config);
+      modules_[kLn2LayerName] = MakeRMSNorm(config);
       break;
     default:
       LOG(FATAL) << "Unsupported norm type";
@@ -331,8 +337,7 @@ TransformerLastStage::TransformerLastStage(const TransformerConfig &config)
           std::make_shared<nn::LayerNorm>(std::vector<int64_t>{config_.n_embd});
       break;
     case NormType::kRMSNorm:
-      modules_[kLnFLayerName] =
-          std::make_shared<RMSNorm>(config.n_embd, config.norm_eps);
+      modules_[kLnFLayerName] = MakeRMSNorm(config);
       break;
     default:
       LOG(FATAL) << "Unsupported norm type";
