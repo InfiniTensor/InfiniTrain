@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "infini_train/include/device.h"
 #include "infini_train/include/layout_dispatch.h"
 
 namespace infini_train {
@@ -18,6 +19,12 @@ class Tensor;
 class TensorBuffer;
 
 inline constexpr size_t kMaxCudaLayoutRank = 8;
+
+// Backend capability is separate from the graph's shared-view policy.
+// Each alias operation still validates its own rank and dtype limits.
+inline bool SupportsSharedViews(const Device &device) {
+  return device.IsCPU() || device.IsCUDA();
+}
 
 // A kernel may read several mappings of the same buffer in one scope.
 class LayoutRead {

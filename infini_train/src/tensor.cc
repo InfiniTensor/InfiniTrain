@@ -328,6 +328,8 @@ std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
   if (start < 0) start += size;
   if (start < 0 || start > size || length < 0 || length > size - start)
     throw std::invalid_argument("invalid Narrow start or length");
+  // Unlike Slice, Narrow must never fall back to a copy.
+  CheckViewLayout();
   return Slice(dim, start, start + length);
 }
 

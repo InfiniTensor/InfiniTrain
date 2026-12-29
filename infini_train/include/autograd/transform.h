@@ -58,6 +58,7 @@ class Transpose : public Function {
  private:
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
+  bool use_alias_ = false;
 };
 
 class Permute : public Function {
@@ -211,6 +212,7 @@ class Slice : public Function {
 
  private:
   friend class Function;
+  bool use_alias_ = false;
   std::vector<int64_t> input_dims_;
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;

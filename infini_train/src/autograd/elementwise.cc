@@ -40,7 +40,11 @@ void CheckOperand(LayoutPlan &plan, const Tensor &t, bool allow_int64 = false) {
                            (allow_int64 && t.Dtype() == DataType::kINT64);
   if (!valid_dtype) plan.Reject("unsupported_dtype");
   const auto device = t.GetDevice();
-  if (!device.IsCPU() && !device.IsCUDA()) plan.Reject("unsupported_device");
+  // Original pointwise kernels accept nonempty, dense operands.
+  if (!SupportsSharedViews(device)) {
+    if (!t.IsContiguous()) plan.Reject("unsupported_layout");
+    if (!t.NumElements()) plan.Reject("empty_legacy_kernel");
+  }
   if (device.IsCUDA() &&
       (t.Dims().size() > kMaxCudaLayoutRank || t.NumElements() > INT32_MAX))
     plan.Reject("kernel_size_limit");
@@ -85,9 +89,8 @@ TensorPtr RunPointwise(const char *op, const char *key, bool backward,
     resolved = plan.PlanLayout(
         {{*first, LayoutRole::kRead}, {*second, LayoutRole::kRead}}, key, key,
         !reason, reason);
-    // PlanLayout has checked device equality. Equal shape and dtype imply
-    // identical rank, element count and dtype constraints for both operands.
-    if (!same || first->Dtype() != second->Dtype())
+    // Equal shape and dtype do not guarantee equal strides.
+    if (!same || first->Dtype() != second->Dtype() || !second->IsContiguous())
       CheckOperand(plan, *second, kAllowInt64);
     if (first->Dtype() != second->Dtype() &&
         (!IsFloatingPointDType(first->Dtype()) ||
@@ -106,6 +109,9 @@ TensorPtr RunPointwise(const char *op, const char *key, bool backward,
     } catch (const std::invalid_argument &) {
       plan.Reject("incompatible_shape");
     }
+    // The original kernels only broadcast the right-hand input.
+    if (!SupportsSharedViews(first->GetDevice()) && shape != first->Dims())
+      plan.Reject("unsupported_broadcast");
     if (!empty && first->GetDevice().IsCUDA()) {
       int64_t count = 1;
       for (auto dim : shape) {

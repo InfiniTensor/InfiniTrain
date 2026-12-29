@@ -356,8 +356,8 @@ std::shared_ptr<Tensor> Tensor::MakeAlias(const std::vector<int64_t> &dims,
 // view families still require their own forward and backward dtype checks.
 void Tensor::CheckViewLayout() const {
   const auto device = GetDevice();
-  if (!(device.IsCPU() ||
-        (device.IsCUDA() && Dims().size() <= kMaxCudaLayoutRank)))
+  if (!SupportsSharedViews(device) ||
+      (device.IsCUDA() && Dims().size() > kMaxCudaLayoutRank))
     throw std::invalid_argument("unsupported shared view layout");
   if (requires_grad_ && !IsFloatingPointDType(dtype_))
     throw std::invalid_argument(
@@ -953,8 +953,7 @@ void PlanGradientUpdate(LayoutPlan &plan,
     plan.PlanLayout({{*target, LayoutRole::kReadWrite}}, "AccumulateGrad");
   }
   const auto device = target->GetDevice();
-  if (device.IsPrivateUse1() || !IsFloatingPointDType(target->Dtype()))
-    plan.Reject("unsupported_dtype");
+  if (!IsFloatingPointDType(target->Dtype())) plan.Reject("unsupported_dtype");
   if (device.IsCUDA() && target->NumElements() > INT32_MAX)
     plan.Reject("kernel_size_limit");
 }

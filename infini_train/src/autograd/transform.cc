@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "glog/logging.h"
@@ -55,16 +56,30 @@ std::vector<std::shared_ptr<Tensor>> Triu::Backward(
       {device, "TriuBackward"}, grad_output, diagonal_)};
 }
 
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+using Indices = std::vector<int64_t>;
+
+// A backend may implement only the forward copy. Check each optional
+// kernel when needed, before GetKernel's fatal lookup.
+const KernelFunction &CopyKernel(const Device &device, const char *name) {
+  auto &dispatcher = Dispatcher::Instance();
+  if (!dispatcher.HasKernel({device.type(), name}))
+    throw std::invalid_argument(std::string("missing copy kernel: ") + name);
+  return dispatcher.GetKernel({device.type(), name});
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  if (layout_options_.shared_views)
-    return {input->TransposeAlias(dim0_, dim1_)};
+  const auto device = input->GetDevice();
+  use_alias_ = layout_options_.shared_views && SupportsSharedViews(device);
+  if (use_alias_) return {input->TransposeAlias(dim0_, dim1_)};
   const auto dim0 = input->NormalizeAxis(dim0_);
   const auto dim1 = input->NormalizeAxis(dim1_);
-  const auto device = input->GetDevice();
   if (device.IsCPU() && input->Dtype() != DataType::kFLOAT32)
     throw std::invalid_argument("CPU Transpose requires FP32");
   if (device.IsCUDA() && input->Dims().size() > kMaxCudaLayoutRank)
@@ -74,20 +89,20 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
     std::swap(dims[dim0], dims[dim1]);
     return {std::make_shared<Tensor>(dims, input->Dtype(), device)};
   }
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "TransposeForward"}, input, dim0, dim1)};
+  return {CopyKernel(device, "TransposeForward")
+              .Call<TensorPtr, const TensorPtr &, int64_t, int64_t>(input, dim0,
+                                                                    dim1)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
 
-  if (layout_options_.shared_views)
-    return {grad_output->TransposeAlias(dim0_, dim1_)};
+  if (use_alias_) return {grad_output->TransposeAlias(dim0_, dim1_)};
   if (!grad_output->NumElements()) return Forward(grad_outputs);
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
+  return {CopyKernel(grad_output->GetDevice(), "TransposeBackward")
+              .Call<TensorPtr, const TensorPtr &, int64_t, int64_t>(
+                  grad_output, dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Permute::Forward(
@@ -360,20 +375,22 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-  const auto range = NormalizeSlice(input->Dims(), starts_, ends_, steps_,
-                                    layout_options_.shared_views);
-  if (layout_options_.shared_views)
+  const auto device = input->GetDevice();
+  use_alias_ = layout_options_.shared_views && SupportsSharedViews(device);
+  const auto range =
+      NormalizeSlice(input->Dims(), starts_, ends_, steps_, use_alias_);
+  if (use_alias_)
     return {input->SliceAlias(range.starts, range.sizes, range.steps)};
 
-  const auto device = input->GetDevice();
   if (device.IsCPU() && input->Dtype() != DataType::kFLOAT32)
     throw std::invalid_argument("CPU Slice requires FP32");
   if (range.empty)
     return {std::make_shared<Tensor>(range.sizes, input->Dtype(), device)};
   if (range.sizes.empty()) return {input->CopyLogical(false)};
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SliceForward"}, input, range.starts, range.ends,
-      range.steps)};
+  return {
+      CopyKernel(device, "SliceForward")
+          .Call<TensorPtr, const TensorPtr &, const Indices &, const Indices &,
+                const Indices &>(input, range.starts, range.ends, range.steps)};
 }
 
 void Slice::SetupContext(
@@ -381,7 +398,10 @@ void Slice::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &input = input_tensors[0];
   input_dims_ = input->Dims();
-  if (!layout_options_.shared_views) ctx_.SaveForBackward({input});
+  // In a shared-view graph, saving a legacy kernel's mutable output
+  // requires version tracking. Only request it for a live gradient edge.
+  if (!use_alias_ && (!layout_options_.shared_views || input->requires_grad()))
+    ctx_.SaveForBackward({input});
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Backward(
@@ -391,7 +411,7 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
                                     /*preserve_strides=*/false);
   if (grad_output->Dims() != range.sizes)
     throw std::invalid_argument("Slice gradient shape mismatch");
-  if (layout_options_.shared_views || range.empty) {
+  if (use_alias_ || range.empty) {
     // Scatter into the logical parent using the upstream layout.
     auto grad = std::make_shared<Tensor>(input_dims_, grad_output->Dtype(),
                                          grad_output->GetDevice());
@@ -405,10 +425,10 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   const auto &input = saved_tensors[0];
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceBackward"}, grad_output, input, range.starts, range.ends,
-      range.steps)};
+  return {CopyKernel(grad_output->GetDevice(), "SliceBackward")
+              .Call<TensorPtr, const TensorPtr &, const TensorPtr &,
+                    const Indices &, const Indices &, const Indices &>(
+                  grad_output, input, range.starts, range.ends, range.steps)};
 }
 
 }  // namespace infini_train::autograd
