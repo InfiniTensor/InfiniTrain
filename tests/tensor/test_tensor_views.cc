@@ -225,6 +225,7 @@ TEST_P(TensorViewTest, ExpandBackwardReducesNonUniformGradientsAlongEachAxis) {
   check({3}, dy, {5, 7, 9});
   check({1, 1}, dy, {21});
   check({2, 1}, dy, {6, 15});
+  check({1, 2}, dy->Reshape({3, 2}), {9, 12});
   check({1, 2}, dy->Transpose(0, 1), {6, 15});
   const float padded[] = {0, 1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8};
   auto rows = std::make_shared<Tensor>(padded, Shape{2, 2, 3},
