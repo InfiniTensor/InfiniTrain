@@ -1,4 +1,5 @@
 #include <atomic>
+#include <latch>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -8,6 +9,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/core/runtime/cuda_blas.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/stream_guard.h"
 #include "infini_train/include/tensor.h"
@@ -217,6 +219,50 @@ TEST_F(StreamGuardTest, BlasHandleIsReusedAfterThreadExit) {
   second_worker.join();
   ASSERT_NE(first_handle, nullptr);
   EXPECT_EQ(first_handle, second_handle);
+}
+
+TEST_F(StreamGuardTest, ReleaseIdleBlasHandlesAllowsReuseAfterCleanup) {
+  core::cuda::ReleaseIdleBlasHandles();
+  std::unique_ptr<core::Stream> stream(impl_->CreateStream(device0_));
+  core::StreamGuard guard(device0_, stream.get());
+  ASSERT_NE(impl_->GetBlasHandle(device0_), nullptr);
+  EXPECT_EQ(core::cuda::ReleaseIdleBlasHandles(), 1u);
+  EXPECT_EQ(core::cuda::ReleaseIdleBlasHandles(), 0u);
+  EXPECT_EQ(impl_->GetDevice(), device0_);
+  EXPECT_EQ(impl_->GetStream(device0_), stream.get());
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
+                                    DataType::kFLOAT32, device0_);
+  x->Fill(2.0f);
+  auto result = x->Matmul(x);
+  impl_->SynchronizeStream(stream.get());
+  auto host = result->To(Device());
+  const auto *values = static_cast<const float *>(host.DataPtr());
+  for (size_t i = 0; i < host.NumElements(); ++i) {
+    EXPECT_FLOAT_EQ(values[i], 8.0f);
+  }
+  EXPECT_EQ(core::cuda::ReleaseIdleBlasHandles(), 1u);
+}
+
+TEST_F(StreamGuardTest, ReleaseSkipsADeviceWithAnotherReservation) {
+  core::cuda::ReleaseIdleBlasHandles();
+  auto *local = impl_->GetBlasHandle(device0_);
+  std::latch ready(1);
+  std::latch resume(1);
+  std::thread worker([&] {
+    core::DeviceGuard guard(device0_);
+    auto *other = impl_->GetBlasHandle(device0_);
+    ready.count_down();
+    resume.wait();
+    EXPECT_EQ(impl_->GetBlasHandle(device0_), other);
+    EXPECT_NE(other, local);
+  });
+  ready.wait();
+  EXPECT_EQ(core::cuda::ReleaseIdleBlasHandles(), 0u);
+  EXPECT_EQ(impl_->GetBlasHandle(device0_), local);
+  resume.count_down();
+  worker.join();
+  EXPECT_EQ(core::cuda::ReleaseIdleBlasHandles(), 2u);
+  EXPECT_EQ(core::cuda::ReleaseIdleBlasHandles(), 0u);
 }
 
 TEST_F(StreamGuardTest, BlasHandleFollowsNestedStreamGuards) {

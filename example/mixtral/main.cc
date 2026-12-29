@@ -31,6 +31,9 @@
 #endif
 
 #include "infini_train/include/autocast.h"
+#ifdef USE_CUDA
+#include "infini_train/include/core/runtime/cuda_blas.h"
+#endif
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/device.h"
@@ -433,6 +436,13 @@ int main(int argc, char *argv[]) {
       INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS &&
       Device::ParseType(FLAGS_device).value() ==
           Device::DeviceType::kPrivateUse1;
+#endif
+
+#ifdef USE_CUDA
+  // All training threads have joined and the CUDA runtime is still available.
+  if (Device::ParseType(FLAGS_device).value() == Device::DeviceType::kCUDA) {
+    core::cuda::ReleaseIdleBlasHandles();
+  }
 #endif
 
   gflags::ShutDownCommandLineFlags();
