@@ -12,6 +12,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -231,6 +233,82 @@ MapCheckpointStateToLocal(
   return local_state;
 }
 
+DataType ParseCheckpointDataType(const std::string &value) {
+  static const std::unordered_map<std::string, DataType> legacy_names = {
+      {"bfloat16", DataType::kBFLOAT16}, {"float16", DataType::kFLOAT16},
+      {"float32", DataType::kFLOAT32},   {"float64", DataType::kFLOAT64},
+  };
+  if (const auto it = legacy_names.find(value); it != legacy_names.end()) {
+    return it->second;
+  }
+  for (const auto &[dtype, description] : kDataTypeToDesc) {
+    if (description == value) {
+      return dtype;
+    }
+  }
+  LOG(FATAL) << "Unsupported checkpoint tensor dtype: " << value;
+  return DataType::kFLOAT32;
+}
+
+std::unordered_map<std::string, std::shared_ptr<Tensor>>
+BuildOptimizerStateTargetsFromMetadata(
+    const Checkpoint::CheckpointMetadata &metadata,
+    const ShardedStateDict &model_state,
+    const NamedParameterList &optimizer_parameters,
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>> &existing) {
+  std::unordered_map<const Tensor *, std::string> local_name_by_tensor;
+  for (const auto &[name, parameter] : optimizer_parameters) {
+    CHECK(parameter != nullptr);
+    local_name_by_tensor.emplace(parameter.get(), name);
+  }
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> result = existing;
+  std::unordered_set<std::string> synthesized;
+  for (const auto &entry : metadata.tensors) {
+    std::string_view prefix;
+    if (entry.key == optimizers::kAdamStepKey) {
+      if (!result.contains(std::string(optimizers::kAdamStepKey))) {
+        auto device = optimizer_parameters.empty()
+                          ? Device()
+                          : optimizer_parameters.front().second->GetDevice();
+        result.emplace(std::string(optimizers::kAdamStepKey),
+                       std::make_shared<Tensor>(std::vector<int64_t>{},
+                                                DataType::kINT64, device));
+      }
+      continue;
+    }
+    if (entry.key.starts_with(optimizers::kAdamFirstMomentPrefix)) {
+      prefix = optimizers::kAdamFirstMomentPrefix;
+    } else if (entry.key.starts_with(optimizers::kAdamSecondMomentPrefix)) {
+      prefix = optimizers::kAdamSecondMomentPrefix;
+    } else if (entry.key.starts_with(optimizers::kSGDMomentumPrefix)) {
+      prefix = optimizers::kSGDMomentumPrefix;
+    } else {
+      continue;
+    }
+    const auto global_parameter_name = entry.key.substr(prefix.size());
+    const auto model_it = model_state.tensors.find(global_parameter_name);
+    CHECK(model_it != model_state.tensors.end())
+        << "Optimizer checkpoint state has no model tensor: " << entry.key;
+    const auto *parameter = model_it->second.local_tensor;
+    CHECK(parameter != nullptr)
+        << "Optimizer checkpoint state has no local parameter: " << entry.key;
+    const auto name_it = local_name_by_tensor.find(parameter);
+    CHECK(name_it != local_name_by_tensor.end())
+        << "Optimizer checkpoint state has no optimizer parameter identity: "
+        << entry.key;
+    const auto local_key = std::string(prefix) + name_it->second;
+    if (result.contains(local_key) || !synthesized.insert(local_key).second) {
+      continue;
+    }
+    result.emplace(local_key,
+                   std::make_shared<Tensor>(
+                       model_it->second.local_shape,
+                       ParseCheckpointDataType(entry.dtype_str),
+                       parameter->GetDevice()));
+  }
+  return result;
+}
+
 void SynchronizeCheckpointRanks(const nn::Module &model) {
   if (nn::parallel::global::GetWorldSize() == 1) {
     return;
@@ -339,9 +417,11 @@ void Checkpoint::Load(const std::filesystem::path &checkpoint_dir,
   state.vpp_size = nn::parallel::global::GetVirtualPipelineParallelSize();
 
   if (optimizer != nullptr) {
+    const auto optimizer_state = BuildOptimizerStateTargetsFromMetadata(
+        metadata, model_sharded_state, optimizer->NamedParameters(),
+        optimizer->StateDict());
     auto optimizer_sharded_state = checkpoint::BuildOptimizerShardedStateDict(
-        model_sharded_state, optimizer->StateDict(),
-        optimizer->NamedParameters());
+        model_sharded_state, optimizer_state, optimizer->NamedParameters());
     auto optimizer_plan =
         checkpoint::LoadPlanner::PlanReshard(metadata, optimizer_sharded_state);
     auto optimizer_result = strategy.Execute(checkpoint_dir, optimizer_plan);
@@ -537,7 +617,8 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (key.starts_with(optimizers::kAdamOptimizerPrefix) ||
+          key.starts_with(optimizers::kSGDMomentumPrefix)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +642,8 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!key.starts_with(optimizers::kAdamOptimizerPrefix) &&
+          !key.starts_with(optimizers::kSGDMomentumPrefix)) {
         continue;
       }
       CHECK(!info.local_key.empty())

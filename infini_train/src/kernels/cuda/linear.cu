@@ -15,7 +15,7 @@
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
-
+#include "infini_train/src/kernels/cuda/deterministic.h"
 namespace infini_train::kernels::cuda {
 
 template <typename T>
@@ -27,6 +27,12 @@ __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
   }
   int j = idx % out_features;
   output[idx] = bias[j];
+}
+
+__global__ void AddBias(float *output, const float *bias, int64_t count,
+                        int64_t cols) {
+  auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) output[i] = __fadd_rn(output[i], bias[i % cols]);
 }
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
@@ -74,10 +80,16 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
-  const float beta = bias ? 1.0f : 0.0f;
+  // GEMM with beta=1 can fold bias into a partial sum. Round the dot
+  // product first in deterministic FP32 mode.
+  const bool post_bias =
+      bias && dtype == DataType::kFLOAT32 && bs > 1 && DeterministicVision();
+  const float beta = bias && !post_bias ? 1.0f : 0.0f;
   if (bias) {
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], out_features);
+  }
+  if (bias && !post_bias) {
     int threads_per_block = 256;
     int num_blocks =
         (bs * out_features + threads_per_block - 1) / threads_per_block;
@@ -149,6 +161,13 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
         });
   }
 
+  if (post_bias && out_features > 0) {
+    const auto count = bs * out_features;
+    AddBias<<<(count + 255) / 256, 256, 0, cuda_stream>>>(
+        static_cast<float *>(output->DataPtr()),
+        static_cast<const float *>(bias->DataPtr()), count, out_features);
+    CHECK_EQ(cudaGetLastError(), cudaSuccess);
+  }
   return output;
 }
 
@@ -328,6 +347,15 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   return grad_weight;
 }
 
+__global__ void BiasSum(const float *dy, float *db, int64_t rows,
+                        int64_t cols) {
+  auto col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= cols) return;
+  float partial[4] = {};
+  for (int64_t r = 0; r < rows; ++r) partial[r % 4] += dy[r * cols + col];
+  db[col] = partial[0] + partial[1] + partial[2] + partial[3];
+}
+
 std::shared_ptr<Tensor> LinearBackwardBias(
     const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
   const auto &dims = grad_output->Dims();
@@ -353,6 +381,14 @@ std::shared_ptr<Tensor> LinearBackwardBias(
               ->GetStream(device))
           ->cuda_stream();
 
+  if (DeterministicVision() && compute_dtype == DataType::kFLOAT32 &&
+      out_features > 0) {
+    BiasSum<<<(out_features + 127) / 128, 128, 0, cuda_stream>>>(
+        static_cast<const float *>(grad_output->DataPtr()),
+        static_cast<float *>(grad_bias->DataPtr()), bs, out_features);
+    CHECK_EQ(cudaGetLastError(), cudaSuccess);
+    return grad_bias;
+  }
   // d_bias = \sum_i(i=0, bs-1) d_output[i]
   // TODO(dcj): use thrust::fill or reduce kernel do this
   constexpr int BLOCK_SIZE = 256;

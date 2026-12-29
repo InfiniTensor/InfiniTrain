@@ -16,6 +16,9 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#ifdef USE_VISION_CPU_REFERENCE
+#include "infini_train/src/kernels/cpu/vision_onednn.h"
+#endif
 namespace infini_train::kernels::cpu {
 namespace {
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
@@ -32,43 +35,31 @@ std::shared_ptr<Tensor> CrossEntropyForward(
 
   auto output =
       std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32);
-  static_cast<float *>(output->DataPtr())[0] = 0.0f;
+  const auto *logits = static_cast<const float *>(input->DataPtr());
+  CHECK_GT(num_classes, 0);
+  double loss = 0.0;
   for (int64_t i = 0; i < bs; ++i) {
-    float max_logit = kNegativeInfinity;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      max_logit = std::max(
-          max_logit,
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
+    const auto *row = logits + i * num_classes;
+    const float max_logit = *std::max_element(row, row + num_classes);
+    double sum_exp = 0.0;
+    for (int j = 0; j < num_classes; ++j) {
+      sum_exp += std::exp(static_cast<double>(row[j]) - max_logit);
     }
-    float sum_exp = 0.0f;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      sum_exp += exp(
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
-          max_logit);
-    }
-    // TODO(dcj): support multi datatypes later
+    int64_t label = 0;
     if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      label = static_cast<const uint8_t *>(target->DataPtr())[i];
     } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      label = static_cast<const int64_t *>(target->DataPtr())[i];
     } else {
       LOG(FATAL) << "Unsupported target data type: "
                  << static_cast<int>(target->Dtype());
     }
+    CHECK_GE(label, 0);
+    CHECK_LT(label, num_classes);
+    // Keep the target in log space even when its probability underflows.
+    loss += std::log(sum_exp) - (static_cast<double>(row[label]) - max_logit);
   }
-  static_cast<float *>(output->DataPtr())[0] /= bs;
+  *static_cast<float *>(output->DataPtr()) = static_cast<float>(loss / bs);
   return {output};
 }
 
@@ -91,6 +82,14 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
           max_logit,
           static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
     }
+#ifdef USE_VISION_CPU_REFERENCE
+    if (vision_dnn::Enabled() && num_classes > 0 && num_classes < 16) {
+      vision_dnn::Probabilities(
+          static_cast<const float *>(input->DataPtr()) + i * num_classes,
+          softmax.data() + i * num_classes, num_classes, max_logit);
+      continue;
+    }
+#endif
     float sum_exp = 0.0f;
     for (int64_t j = 0; j < num_classes; ++j) {
       sum_exp += exp(

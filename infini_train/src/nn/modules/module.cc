@@ -49,6 +49,19 @@ std::unique_ptr<NoSyncGuard> Module::no_sync() { return nullptr; }
 
 const std::string &Module::type() const { return type_; }
 
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (const auto &[name, child] : modules_) {
+    if (child) {
+      child->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
+
 std::vector<std::shared_ptr<Tensor>> Module::Parameters() const {
   const auto &named_parameters = NamedParameters();
 

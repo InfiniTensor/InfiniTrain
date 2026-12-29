@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -54,6 +55,22 @@ TEST_P(AutogradLossTest, CrossEntropyForwardAndBackwardValues) {
     }
   }
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
+}
+
+TEST_P(AutogradLossTest, CrossEntropyLargeLogitGap) {
+  // exp(-1000) underflows even in double, but the loss and gradient are finite.
+  const std::vector<float> values{-500.f, 500.f};
+  auto logits =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{1, 2},
+                               DataType::kFLOAT32, GetDevice());
+  for (auto dtype : {DataType::kINT64, DataType::kUINT8}) {
+    auto target =
+        std::make_shared<Tensor>(std::vector<int64_t>{1}, dtype, GetDevice());
+    target->Fill(0);
+    auto loss = std::make_shared<autograd::CrossEntropy>();
+    auto output = loss->Apply({logits, target}).at(0);
+    test::ExpectTensorNear(output, 1000.f, 1e-5f);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradLossTest);

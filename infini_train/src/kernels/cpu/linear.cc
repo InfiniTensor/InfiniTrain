@@ -1,3 +1,8 @@
+#ifdef USE_VISION_CPU_REFERENCE
+#include <climits>
+
+#include <mkl_cblas.h>
+#endif
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -10,6 +15,9 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#ifdef USE_VISION_CPU_REFERENCE
+#include "infini_train/src/kernels/cpu/vision_onednn.h"
+#endif
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
@@ -45,7 +53,20 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   *output_dims.rbegin() = out_features;
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
-  if (transpose) {
+#ifdef USE_VISION_CPU_REFERENCE
+  const auto rows = in_features > 0 && out_features > 0
+                        ? input->NumElements() / in_features
+                        : 0;
+  if (transpose && vision_dnn::Enabled() && rows > 0 && rows <= INT_MAX &&
+      in_features <= INT_MAX && out_features <= INT_MAX) {
+    cblas_sgemm(CblasColMajor, CblasTrans, CblasNoTrans, out_features, rows,
+                in_features, 1.f, static_cast<const float *>(weight->DataPtr()),
+                in_features, static_cast<const float *>(input->DataPtr()),
+                in_features, 0.f, static_cast<float *>(output->DataPtr()),
+                out_features);
+  } else
+#endif
+      if (transpose) {
     output->EigenMatrix() =
         input->EigenMatrix() * weight->EigenMatrix().transpose();
   } else {
@@ -75,7 +96,21 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   */
   CHECK_GE(input_dims.size(), 2);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
-  if (transpose) {
+#ifdef USE_VISION_CPU_REFERENCE
+  const auto rows = in_features > 0 && out_features > 0
+                        ? grad_output->NumElements() / out_features
+                        : 0;
+  if (transpose && vision_dnn::Enabled() && rows > 0 && rows <= INT_MAX &&
+      in_features <= INT_MAX && out_features <= INT_MAX) {
+    cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, in_features, rows,
+                out_features, 1.f,
+                static_cast<const float *>(weight->DataPtr()), in_features,
+                static_cast<const float *>(grad_output->DataPtr()),
+                out_features, 0.f, static_cast<float *>(grad_input->DataPtr()),
+                in_features);
+  } else
+#endif
+      if (transpose) {
     grad_input->EigenMatrix() =
         grad_output->EigenMatrix() * weight->EigenMatrix();
   } else {
@@ -102,7 +137,20 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
-  if (transpose) {
+#ifdef USE_VISION_CPU_REFERENCE
+  const auto rows = in_features > 0 && out_features > 0
+                        ? grad_output->NumElements() / out_features
+                        : 0;
+  if (transpose && vision_dnn::Enabled() && rows > 0 && rows <= INT_MAX &&
+      in_features <= INT_MAX && out_features <= INT_MAX) {
+    cblas_sgemm(
+        CblasColMajor, CblasNoTrans, CblasTrans, in_features, out_features,
+        rows, 1.f, static_cast<const float *>(input->DataPtr()), in_features,
+        static_cast<const float *>(grad_output->DataPtr()), out_features, 0.f,
+        static_cast<float *>(grad_weight->DataPtr()), in_features);
+  } else
+#endif
+      if (transpose) {
     grad_weight->EigenMatrix() =
         grad_output->EigenMatrix().transpose() * input->EigenMatrix();
   } else {
@@ -119,6 +167,16 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   */
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features},
                                             DataType::kFLOAT32);
+#ifdef USE_VISION_CPU_REFERENCE
+  if (vision_dnn::Enabled() && out_features > 0) {
+    auto rows = grad_output->NumElements() / out_features;
+    auto dy = static_cast<const float *>(grad_output->DataPtr());
+    for (int64_t i = 0; i < out_features; ++i)
+      static_cast<float *>(grad_bias->DataPtr())[i] =
+          vision_dnn::SumColumn(dy + i, rows, out_features);
+    return grad_bias;
+  }
+#endif
   grad_bias->EigenVector() = grad_output->EigenMatrix().colwise().sum();
   return grad_bias;
 }

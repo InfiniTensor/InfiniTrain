@@ -241,6 +241,66 @@ TEST_P(CheckpointSerializationTest, SaveAndLoadModelFP32) {
   std::filesystem::remove_all(dir);
 }
 
+TEST_P(CheckpointSerializationTest,
+       SGDMomentumRoundTripsThroughPublicCheckpointAndResumes) {
+  auto dir = std::filesystem::temp_directory_path() /
+             "test_ckpt_sgd_momentum_round_trip";
+  std::filesystem::remove_all(dir);
+
+  auto make_model = [this]() {
+    auto model = std::make_shared<NamedParameterModule>();
+    auto parameter = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                              DataType::kFLOAT32, GetDevice());
+    parameter->Fill(1.0f);
+    parameter->set_requires_grad(true);
+    model->AddParameter("weight", parameter);
+    return std::pair{model, parameter};
+  };
+  auto [model1, parameter1] = make_model();
+  auto [model2, parameter2] = make_model();
+  auto optimizer1 = std::make_shared<optimizers::SGD>(
+      model1->NamedParameters(), 0.1f, 0.9f);
+  auto optimizer2 = std::make_shared<optimizers::SGD>(
+      model2->NamedParameters(), 0.1f, 0.9f);
+  auto take_step = [](const std::shared_ptr<Tensor> &parameter,
+                      optimizers::SGD &optimizer) {
+    optimizer.ZeroGrad();
+    parameter->Mul(3.0f)->Mean(0)->Backward();
+    optimizer.Step();
+  };
+  auto expect_tensor_equal = [](const std::shared_ptr<Tensor> &expected,
+                                const std::shared_ptr<Tensor> &actual) {
+    auto expected_cpu = expected->To(Device());
+    auto actual_cpu = actual->To(Device());
+    ASSERT_EQ(expected_cpu.Dims(), actual_cpu.Dims());
+    auto *expected_values =
+        static_cast<const float *>(expected_cpu.DataPtr());
+    auto *actual_values = static_cast<const float *>(actual_cpu.DataPtr());
+    for (size_t i = 0; i < expected_cpu.NumElements(); ++i) {
+      EXPECT_NEAR(expected_values[i], actual_values[i], 1e-6f) << i;
+    }
+  };
+
+  take_step(parameter1, *optimizer1);
+  TrainerState saved{.global_step = 1, .consumed_train_samples = 1};
+  Checkpoint::Save(dir, *model1, optimizer1.get(), saved, nullptr);
+
+  TrainerState loaded;
+  Checkpoint::Load(dir, *model2, optimizer2.get(), loaded, nullptr);
+  EXPECT_EQ(loaded.global_step, 1);
+  expect_tensor_equal(parameter1, parameter2);
+
+  take_step(parameter1, *optimizer1);
+  take_step(parameter2, *optimizer2);
+  expect_tensor_equal(parameter1, parameter2);
+  ASSERT_TRUE(optimizer1->StateDict().contains("sgd.m.weight"));
+  ASSERT_TRUE(optimizer2->StateDict().contains("sgd.m.weight"));
+  expect_tensor_equal(optimizer1->StateDict().at("sgd.m.weight"),
+                      optimizer2->StateDict().at("sgd.m.weight"));
+
+  std::filesystem::remove_all(dir);
+}
+
 TEST_P(CheckpointSerializationTest, DirectMetadataOffsetSupportsColumnSlices) {
   auto dir = std::filesystem::temp_directory_path() / "test_ckpt_region";
   std::filesystem::remove_all(dir);
