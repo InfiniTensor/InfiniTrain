@@ -1,8 +1,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <functional>
 #include <memory>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -16,7 +18,66 @@
 using namespace infini_train;
 
 class AutogradTransformBackwardTest
-    : public infini_train::test::InfiniTrainTest {};
+    : public infini_train::test::InfiniTrainTest {
+ protected:
+  void CheckTranspose(const std::vector<int64_t> &dims, int dim0, int dim1) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rank=" << dims.size() << " axes=" << dim0 << "," << dim1);
+    const int rank = static_cast<int>(dims.size());
+    const int a = dim0 < 0 ? dim0 + rank : dim0;
+    const int b = dim1 < 0 ? dim1 + rank : dim1;
+    auto out_dims = dims;
+    std::swap(out_dims[a], out_dims[b]);
+
+    const int64_t n = std::accumulate(dims.begin(), dims.end(), int64_t{1},
+                                      std::multiplies<int64_t>());
+    std::vector<float> values(n), grad(n), expected(n), expected_grad(n);
+    std::iota(values.begin(), values.end(), 0.0f);
+    std::iota(grad.begin(), grad.end(), 1.0f);
+
+    // Scatter input values and gather gradients using explicit coordinates.
+    std::vector<int64_t> coords(rank);
+    for (int64_t i = 0; i < n; ++i) {
+      int64_t remaining = i;
+      for (int d = rank - 1; d >= 0; --d) {
+        coords[d] = remaining % dims[d];
+        remaining /= dims[d];
+      }
+      std::swap(coords[a], coords[b]);
+      int64_t j = 0;
+      for (int d = 0; d < rank; ++d) {
+        j = j * out_dims[d] + coords[d];
+      }
+      expected[j] = values[i];
+      expected_grad[i] = grad[j];
+    }
+
+    auto input = std::make_shared<Tensor>(values.data(), dims,
+                                          DataType::kFLOAT32, GetDevice());
+    input->set_requires_grad(true);
+    auto output = input->Transpose(dim0, dim1);
+    ASSERT_EQ(output->Dims(), out_dims);
+    test::ExpectTensorFloatEqual(output, expected);
+
+    output->Backward(std::make_shared<Tensor>(grad.data(), out_dims,
+                                              DataType::kFLOAT32, GetDevice()));
+    ASSERT_NE(input->grad(), nullptr);
+    EXPECT_EQ(input->grad()->Dims(), dims);
+    test::ExpectTensorFloatEqual(input->grad(), expected_grad);
+  }
+};
+
+TEST_P(AutogradTransformBackwardTest, TransposeForwardAndBackwardValues) {
+  CheckTranspose({2, 3}, 0, 1);
+  CheckTranspose({2, 3, 4}, -1, 0);
+  CheckTranspose({2, 3, 4}, 1, 1);
+  CheckTranspose({2, 3, 2, 2, 2, 2, 2, 2}, 1, 6);
+  CheckTranspose({2, 1, 2, 1, 1, 2, 1, 1, 3, 2, 1, 2, 1, 1, 2, 4}, 8, 15);
+}
+
+TEST_P(AutogradTransformBackwardTest, Transpose9D) {
+  CheckTranspose({2, 2, 2, 2, 2, 2, 2, 2, 3}, -9, -1);
+}
 
 TEST_P(AutogradTransformBackwardTest, TransposeBackward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
