@@ -194,6 +194,10 @@ void SGD::StepImpl(const std::shared_ptr<Tensor> &lr_device, float grad_scale,
       active_grads.push_back(param->grad());
       active_vels.push_back(momentum_ != 0 ? velocity_[i] : nullptr);
     }
+    // A device learning-rate update has nothing to do when every parameter
+    // has already been marked ready but no gradient was produced.  Keep the
+    // mixed-device/type validation below for any genuinely active parameter.
+    if (!indices && can_fuse && active_params.empty()) return;
     if (can_fuse && !active_params.empty()) {
       core::DeviceGuard guard(first_device);
       Dispatcher::Instance().Call<void>(

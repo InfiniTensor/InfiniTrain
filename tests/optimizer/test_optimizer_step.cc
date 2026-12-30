@@ -150,4 +150,33 @@ TEST_P(OptimizerStepTest, DeviceSubsetsUpdateOnlyReadyGradients) {
   }
 }
 
+TEST_P(OptimizerStepTest, DeviceLearningRateSkipsMissingGradients) {
+  auto device = GetDevice();
+  if (!device.IsCUDA()) GTEST_SKIP() << "requires device learning rate";
+  auto make = [&](float value, int64_t size = 7) {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{size},
+                                      DataType::kFLOAT32, device);
+    t->Fill(value);
+    return t;
+  };
+
+  auto first = make(2.f), second = make(2.f);
+  optimizers::SGD opt({first, second}, .25f, .5f, .125f);
+  auto lr = make(.25f, 1), status = make(3.f, 1);
+
+  // ZeroGrad(set_to_none=true) leaves every parameter without a gradient.
+  // Device-LR stepping should treat that as a no-op instead of reaching the
+  // fallback assertion intended for mixed-device parameters.
+  opt.ZeroGrad(true);
+  opt.StepWithDeviceLR(lr, 1.f, status);
+  test::ExpectTensorFloatEqual(first, 2.f);
+  test::ExpectTensorFloatEqual(second, 2.f);
+
+  first->set_grad(make(128.f));
+  opt.StepWithDeviceLR(lr, 1.f / 128.f, status);
+  test::ExpectTensorFloatEqual(first, 1.6875f);
+  test::ExpectTensorFloatEqual(second, 2.f);
+  test::ExpectTensorFloatEqual(status, 3.f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(OptimizerStepTest);

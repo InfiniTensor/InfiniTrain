@@ -1,3 +1,4 @@
+#include <cassert>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -18,6 +19,15 @@
 namespace infini_train::kernels::cuda {
 namespace {
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
+
+__device__ __forceinline__ void ValidateLabel(int64_t label, int classes) {
+  if (label < 0 || label >= classes) {
+    // Keep a useful device-side assertion in debug builds.  __trap() remains
+    // active in Release builds where NDEBUG removes the assert macro.
+    assert(false && "cross entropy target is out of range");
+    __trap();
+  }
+}
 }
 
 template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
@@ -42,6 +52,7 @@ __global__ void CrossEntropyForwardKernel(
 
   if (tid == 0) {
     shared.target_class = target_ptr[sample_idx];
+    ValidateLabel(static_cast<int64_t>(shared.target_class), num_classes);
   }
   __syncthreads();
 
@@ -100,7 +111,9 @@ __global__ void WarpCrossEntropy(const T *input, const Target *labels,
   for (int delta = 16; delta; delta /= 2)
     sum += __shfl_xor_sync(0xffffffff, sum, delta);
   float logp = (x - maximum) - logf(sum);
-  int label = static_cast<int>(labels[sample]);
+  const int64_t raw_label = static_cast<int64_t>(labels[sample]);
+  ValidateLabel(raw_label, classes);
+  const int label = static_cast<int>(raw_label);
   if constexpr (Backward) {
     if (lane < classes) {
       float scale = common::cuda::Cast<float>(upstream[0]) / batch;
@@ -183,7 +196,7 @@ __global__ void CrossEntropyBackwardKernel(
   __shared__ struct {
     float max_logit;
     float sum_exp;
-    int target_class;
+    int64_t target_class;
     typename cub::BlockReduce<float, BLOCK_SIZE>::TempStorage reduce;
   } shared;
 
@@ -197,7 +210,8 @@ __global__ void CrossEntropyBackwardKernel(
   const size_t idx_base = idx * num_classes;
 
   if (tid == 0) {
-    shared.target_class = static_cast<int>(target_ptr[idx]);
+    shared.target_class = static_cast<int64_t>(target_ptr[idx]);
+    ValidateLabel(shared.target_class, num_classes);
   }
   __syncthreads();
 
@@ -231,7 +245,7 @@ __global__ void CrossEntropyBackwardKernel(
   // calculate the gradient
   const float inv_bs = 1.0f / bs;
   const float scale = 1.0f / shared.sum_exp;
-  const int target = shared.target_class;
+  const int64_t target = shared.target_class;
 
   for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
     const int global_idx = idx_base + i;
@@ -294,6 +308,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
                   num_classes);
       },
       "CUDA CrossEntropyBackward");
+  CUDA_CHECK(cudaGetLastError());
 
   return {grad_input};
 }
