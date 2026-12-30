@@ -10,12 +10,19 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/amp_compat.h"
+
 namespace infini_train::kernels::cpu {
 
-std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &weight,
+std::shared_ptr<Tensor> LinearForward(std::shared_ptr<Tensor> input,
+                                      std::shared_ptr<Tensor> weight,
                                       bool transpose,
-                                      const std::shared_ptr<Tensor> &bias) {
+                                      std::shared_ptr<Tensor> bias) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  weight = ToFloat32(weight);
+  bias = ToFloat32(bias);
+
   /*
   transpose:  output = input * weight^T + bias
   output[*, out_features] = input[*, in_features] * weight[out_features,
@@ -60,10 +67,13 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> LinearBackwardInput(
-    const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &grad_output, bool transpose,
-    int64_t in_features, int64_t out_features,
+    std::shared_ptr<Tensor> weight, std::shared_ptr<Tensor> grad_output,
+    bool transpose, int64_t in_features, int64_t out_features,
     const std::vector<int64_t> &input_dims) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  weight = ToFloat32(weight);
+  grad_output = ToFloat32(grad_output);
+
   /*
   transpose: grad_input = grad_output * weight
   grad_input[*, in_features] = grad_output[*, out_features] *
@@ -86,9 +96,12 @@ std::shared_ptr<Tensor> LinearBackwardInput(
 }
 
 std::shared_ptr<Tensor> LinearBackwardWeight(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output, bool transpose,
-    int64_t in_features, int64_t out_features) {
+    std::shared_ptr<Tensor> input, std::shared_ptr<Tensor> grad_output,
+    bool transpose, int64_t in_features, int64_t out_features) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  grad_output = ToFloat32(grad_output);
+
   /*
   transpose:
   grad_weight[out_features, in_features] = grad_output[*, out_features]^T *
@@ -112,8 +125,11 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   return grad_weight;
 }
 
-std::shared_ptr<Tensor> LinearBackwardBias(
-    const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+std::shared_ptr<Tensor> LinearBackwardBias(std::shared_ptr<Tensor> grad_output,
+                                           int64_t out_features) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  grad_output = ToFloat32(grad_output);
+
   /*
   grad_bias[out_features] = grad_output[*, out_features].sum(axis=0)
   */

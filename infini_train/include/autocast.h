@@ -51,7 +51,8 @@ enum class CastPolicy : uint8_t {
 // Cast-policy maps and their associated operations. The op names should match
 // the ones defined in the op registry.
 inline constexpr std::array kLowerPrecisionOps = {
-    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication"};
+    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication",
+    "Conv2d"};
 inline constexpr std::array kFP32Ops = {
     "Sin",        "Cos",          "Tan",
     "Asin",       "Acos",         "Atan",
@@ -60,7 +61,8 @@ inline constexpr std::array kFP32Ops = {
     "Exp",        "Log",          "Sqrt",
     "Reciprocal", "Rsqrt",        "Prod",
     "Pow",        "CrossEntropy", "VocabParallelCrossEntropy",
-    "LayerNorm"};
+    "LayerNorm",  "BatchNorm2d",  "ReLU",
+    "ReLU6",      "MaxPool2d",    "AdaptiveAvgPool2d"};
 
 // Mapping from operation names to their cast policies. This is the primary
 // construct that is used in autocasting. The op names should match the ones
@@ -71,6 +73,7 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"Linear", CastPolicy::kLowerPrecision},
         {"LinearWithGradAccumulationAndAsyncCommunication",
          CastPolicy::kLowerPrecision},
+        {"Conv2d", CastPolicy::kLowerPrecision},
         {"Sin", CastPolicy::kFP32},
         {"Cos", CastPolicy::kFP32},
         {"Tan", CastPolicy::kFP32},
@@ -94,6 +97,11 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"CrossEntropy", CastPolicy::kFP32},
         {"VocabParallelCrossEntropy", CastPolicy::kFP32},
         {"LayerNorm", CastPolicy::kFP32},
+        {"BatchNorm2d", CastPolicy::kFP32},
+        {"ReLU", CastPolicy::kFP32},
+        {"ReLU6", CastPolicy::kFP32},
+        {"MaxPool2d", CastPolicy::kFP32},
+        {"AdaptiveAvgPool2d", CastPolicy::kFP32},
 };
 
 inline DataType GetDefaultAutocastDtype(Device::DeviceType device_type) {
