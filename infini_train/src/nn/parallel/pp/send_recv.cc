@@ -2,13 +2,14 @@
 
 #include <stddef.h>
 
-#include <algorithm>
 #include <memory>
 #include <ostream>
+#include <string>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -80,8 +81,7 @@ class IRecv : public autograd::Function {
   int peer_rank_ = -1;
   // Dtype shared by activation and gradient payloads on the pipeline wire.
   DataType pipeline_dtype_ = DataType::kFLOAT32;
-  // Number of forward outputs expected by backward.
-  size_t output_count_ = 0;
+  autograd::comm::OutputGradients output_gradients_;
 };
 
 std::vector<std::shared_ptr<Tensor>> ISend::Forward(
@@ -169,7 +169,7 @@ std::vector<std::shared_ptr<Tensor>> IRecv::Forward(
 void IRecv::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
-  output_count_ = output_tensors.size();
+  output_gradients_.Record(output_tensors);
   if (output_tensors.empty()) {
     return;
   }
@@ -182,8 +182,8 @@ std::vector<std::shared_ptr<Tensor>> IRecv::Backward(
                       ->Get(GetPipelineParallelProcessGroupName(
                           cur_device_.Rank().GlobalRank()));
 
-  CHECK_EQ(grad_outputs.size(), output_count_);
-  auto wire_grad_tensors = grad_outputs;
+  auto wire_grad_tensors =
+      output_gradients_.Materialize(grad_outputs, grad_outputs.size());
   for (size_t i = 0; i < wire_grad_tensors.size(); ++i) {
     if (wire_grad_tensors[i]->Dtype() != pipeline_dtype_) {
       wire_grad_tensors[i] =

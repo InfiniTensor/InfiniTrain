@@ -248,6 +248,23 @@ TEST_P(TensorViewTest, FirstGradientAccumulatesFromAnIndependentTemporary) {
   test::ExpectTensorFloatEqual(parameter->grad(), {11, 22, 33, 44});
 }
 
+TEST_P(TensorViewTest, AccumulationSnapshotsOverlappingGradientViews) {
+  const float values[] = {1, 2, 3, 4};
+  for (int offset : {0, 1}) {
+    auto storage = std::make_shared<Tensor>(values, std::vector<int64_t>{4},
+                                            DataType::kFLOAT32, GetDevice());
+    auto parameter = std::make_shared<Tensor>(
+        std::vector<int64_t>{1, 3}, DataType::kFLOAT32, GetDevice(), true);
+    auto buffer = storage->Narrow(0, offset, 3)->View({1, 3});
+    parameter->set_grad(buffer);
+    auto dy = storage->Narrow(0, 1 - offset, 3)->View({3, 1});
+
+    parameter->Transpose(0, 1)->Backward(dy);
+    EXPECT_EQ(parameter->grad().get(), buffer.get());
+    test::ExpectTensorFloatEqual(buffer, {3, 5, 7});
+  }
+}
+
 TEST_P(TensorViewTest, FirstGradientKeepsContiguousSourceViewUnchanged) {
   const float values[] = {1, 2, 3, 4, 5, 6};
   auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{3, 2},
@@ -658,12 +675,22 @@ TEST_P(TensorViewTest, OptimizerAcceptsExactAliasAndDisjointGradient) {
   const std::vector<std::shared_ptr<Tensor>> params{parameter};
 
   parameter->set_grad(parameter->Detach());
-  optimizers::SGD(params, 0.5f).Step();
+  optimizers::SGD optimizer(params, 0.5f);
+  optimizer.Step();
+  test::ExpectTensorFloatEqual(base, {2, 2, 2, 4, 4, 4});
+  optimizer.ZeroGrad(false);
+  ASSERT_NE(parameter->grad(), nullptr);
+  EXPECT_FALSE(parameter->grad()->SharesStorage(*parameter));
+  test::ExpectTensorFloatEqual(parameter->grad(), {0, 0, 0});
   test::ExpectTensorFloatEqual(base, {2, 2, 2, 4, 4, 4});
 
-  parameter->set_grad(base->Narrow(0, 3, 3));
-  optimizers::SGD(params, 0.5f).Step();
+  auto disjoint = base->Narrow(0, 3, 3);
+  parameter->set_grad(disjoint);
+  optimizer.Step();
   test::ExpectTensorFloatEqual(base, {0, 0, 0, 4, 4, 4});
+  optimizer.ZeroGrad(false);
+  EXPECT_EQ(parameter->grad().get(), disjoint.get());
+  test::ExpectTensorFloatEqual(disjoint, {0, 0, 0});
 }
 
 TEST_P(TensorViewTest, OptimizersWriteBackNoncontiguousParameters) {

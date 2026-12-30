@@ -607,6 +607,11 @@ void Tensor::ZeroGrad(bool set_to_none) {
     if (set_to_none) {
       grad_.reset();
     } else {
+      // A step may consume a gradient aliased to the parameter. Clearing that
+      // storage would erase the newly updated parameter as well.
+      if (MayOverlap(*grad_)) {
+        grad_ = std::make_shared<Tensor>(Dims(), Dtype(), GetDevice());
+      }
       grad_->Fill(0.0);
     }
   }

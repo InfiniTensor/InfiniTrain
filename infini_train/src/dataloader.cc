@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
-#include <functional>
-#include <numeric>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -14,6 +12,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/dataset.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -28,24 +27,26 @@ std::shared_ptr<Tensor> Stack(
     const std::vector<std::shared_ptr<Tensor>> &tensors) {
   CHECK(!tensors.empty())
       << "Cannot stack an empty batch. Check DataLoader iterator end handling.";
-  const int batch_size = tensors.size();
-  const auto &dims = tensors[0]->Dims();
-  const int stacked_dim =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
+  const int64_t batch_size = tensors.size();
+  const int64_t stacked_dim = tensors.front()->NumElements();
   auto stacked_tensor = std::make_shared<Tensor>(
       std::vector<int64_t>{batch_size, stacked_dim}, tensors[0]->Dtype());
+  size_t offset = 0;
   for (const auto &tensor : tensors) {
     CHECK_EQ(static_cast<int>(tensors[0]->Dtype()),
              static_cast<int>(tensor->Dtype()));
-    const auto &dims = tensor->Dims();
-    CHECK_EQ(stacked_dim, std::accumulate(dims.begin(), dims.end(), 1,
-                                          std::multiplies<int64_t>()));
-  }
-
-  size_t offset = 0;
-  for (const auto &tensor : tensors) {
-    memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
-           tensor->DataPtr(), tensor->SizeInBytes());
+    CHECK_EQ(stacked_dim, tensor->NumElements());
+    if (stacked_dim == 0) {
+      continue;
+    }
+    if (tensor->GetDevice().IsCPU() && tensor->IsContiguous()) {
+      std::memcpy(static_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
+                  tensor->DataPtr(), tensor->SizeInBytes());
+    } else {
+      // Copy in logical order directly into the flattened batch row.
+      Tensor row(*stacked_tensor, offset, tensor->Dims());
+      row.CopyFrom(*tensor);
+    }
     offset += tensor->SizeInBytes();
   }
   return stacked_tensor;

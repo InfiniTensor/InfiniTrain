@@ -60,6 +60,11 @@ void AccumulateGrad::Accumulate(std::shared_ptr<Tensor> grad_output,
         // NOTE(zbl): must copy, cannot change grad buffer address
         grad->CopyFrom(grad_output);
       } else {
+        // Inverse views can read from a shifted slice of the grad buffer.
+        // Preserve the destination address and snapshot the source first.
+        if (grad->MayOverlap(*grad_output)) {
+          grad_output = grad_output->ContiguousCopy();
+        }
         const auto &kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);

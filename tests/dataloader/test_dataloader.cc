@@ -67,6 +67,34 @@ TEST(DataLoaderTest, RegularDataLoaderKeepsPartialLastBatch) {
   EXPECT_EQ(batches[2], (std::vector<int64_t>{4}));
 }
 
+TEST(DataLoaderTest, StacksViewsInLogicalOrder) {
+  class ViewDataset final : public Dataset {
+   public:
+    size_t Size() const override { return 2; }
+
+    std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> operator[](
+        size_t idx) const override {
+      auto sample = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                             DataType::kINT64);
+      auto *values = static_cast<int64_t *>(sample->DataPtr());
+      for (size_t i = 0; i < sample->NumElements(); ++i) {
+        values[i] = 10 * idx + i + 1;
+      }
+      auto data = idx == 0 ? sample->Transpose(0, 1)
+                           : sample->Narrow(1, 0, 1)->Expand({2, 3});
+      return {data, sample->Slice(1, 0, 3, 2)};
+    }
+  };
+
+  DataLoader loader(std::make_shared<ViewDataset>(), 2);
+  auto [data, labels] = *loader.begin();
+  EXPECT_EQ(data->Dims(), (std::vector<int64_t>{2, 6}));
+  EXPECT_EQ(TensorValues(data),
+            (std::vector<int64_t>{1, 4, 2, 5, 3, 6, 11, 11, 11, 14, 14, 14}));
+  EXPECT_EQ(TensorValues(labels),
+            (std::vector<int64_t>{1, 3, 4, 6, 11, 13, 14, 16}));
+}
+
 TEST(DataLoaderTest, DistributedDataLoaderPartitionsEachStepByRank) {
   const auto dataset = std::make_shared<IndexDataset>(13);
   const size_t batch_size = 2;

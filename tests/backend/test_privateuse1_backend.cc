@@ -6,6 +6,7 @@
 #include <compare>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/core/ccl/ccl.h"
 #include "infini_train/include/core/ccl/ccl_common.h"
 #include "infini_train/include/core/privateuse1_backend.h"
@@ -31,6 +33,8 @@
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
+
+#include "tests/common/test_utils.h"
 
 namespace infini_train::test {
 namespace {
@@ -234,6 +238,130 @@ class FakeProcessGroup final : public nn::parallel::ProcessGroup {
     InitStreams();
   }
 };
+
+// Two logical ranks share the host-backed device. The actual autograd
+// functions still have to route every gradient to the original process group.
+class TwoRankGroup final : public nn::parallel::ProcessGroup {
+ public:
+  using Tensors = std::vector<std::shared_ptr<Tensor>>;
+
+  TwoRankGroup() : ProcessGroup(2, "two-rank") {}
+
+  Tensors Scatter_(const std::shared_ptr<Tensor> &input, std::vector<Device>,
+                   int64_t dim) const override {
+    return input->Split({1, 2}, dim);
+  }
+
+  std::shared_ptr<Tensor> Gather(const Tensors &inputs, Device destination,
+                                 int64_t dim) const override {
+    auto result = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                           DataType::kFLOAT32, destination);
+    result->Narrow(dim, 0, 1)->CopyFrom(inputs.at(0));
+    result->Narrow(dim, 1, 2)->CopyFrom(inputs.at(1));
+    return result;
+  }
+
+  Tensors BroadCast_(const Tensors &inputs) const override {
+    Tensors outputs;
+    for (int rank = 0; rank < 2; ++rank) {
+      for (const auto &input : inputs) {
+        outputs.push_back(input->ContiguousCopy());
+      }
+    }
+    return outputs;
+  }
+
+  Tensors ReduceAddCoalesced(const std::vector<Tensors> &grads,
+                             Device destination) const override {
+    Tensors outputs;
+    for (size_t i = 0; i < grads.at(0).size(); ++i) {
+      auto sum = grads.at(0).at(i)->ContiguousCopy();
+      const auto &other = grads.at(1).at(i);
+      CHECK(sum->Dims() == other->Dims());
+      CHECK(sum->GetDevice() == destination);
+      for (size_t j = 0; j < sum->NumElements(); ++j) {
+        static_cast<float *>(sum->DataPtr())[j] +=
+            static_cast<const float *>(other->DataPtr())[j];
+      }
+      outputs.push_back(sum);
+    }
+    return outputs;
+  }
+};
+
+TEST(CollectiveGradientTest, ScatterZerosUnusedUnequalShards) {
+  InitializeFakeBackend();
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  TwoRankGroup group;
+  for (int used : {0, 1}) {
+    auto input = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                          DataType::kFLOAT32, device, true);
+    auto scatter = std::make_shared<autograd::comm::Scatter>(
+        std::vector<Device>{device, device}, 0, &group);
+    auto shard = scatter->Apply({input})[used];
+    auto dy = std::make_shared<Tensor>(shard->Dims(), shard->Dtype(), device);
+    dy->Fill(7.0f);
+    shard->Backward(dy);
+    ExpectTensorFloatEqual(input->grad(), used == 0
+                                              ? std::vector<float>{7, 0, 0}
+                                              : std::vector<float>{0, 7, 7});
+  }
+}
+
+TEST(CollectiveGradientTest, BroadcastPreservesRankAndInputOrder) {
+  InitializeFakeBackend();
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  TwoRankGroup group;
+  auto first = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                        DataType::kFLOAT32, device, true);
+  auto second = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                         DataType::kFLOAT32, device, true);
+  first->Fill(1.0f);
+  second->Fill(2.0f);
+  auto broadcast = std::make_shared<autograd::comm::Broadcast>(
+      std::vector<Device>{device, device}, &group);
+  auto output = broadcast->Apply({first, second})[3];
+  auto dy = std::make_shared<Tensor>(output->Dims(), output->Dtype(), device);
+  dy->Fill(5.0f);
+  output->Backward(dy);
+  ExpectTensorFloatEqual(first->grad(), 0.0f);
+  ExpectTensorFloatEqual(second->grad(), {5, 5});
+}
+
+TEST(CollectiveGradientTest, ReduceAddBroadcastsZerosForUnusedOutput) {
+  InitializeFakeBackend();
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  TwoRankGroup group;
+  TwoRankGroup::Tensors inputs;
+  for (int64_t width : {1, 2, 1, 2}) {
+    auto input = std::make_shared<Tensor>(std::vector<int64_t>{width},
+                                          DataType::kFLOAT32, device, true);
+    input->Fill(1.0f);
+    inputs.push_back(input);
+  }
+  auto reduce =
+      std::make_shared<autograd::comm::ReduceAddCoalesced>(device, 2, &group);
+  auto output = reduce->Apply(inputs)[1];
+  auto dy = std::make_shared<Tensor>(output->Dims(), output->Dtype(), device);
+  dy->Fill(3.0f);
+  output->Backward(dy);
+  for (size_t rank = 0; rank < 2; ++rank) {
+    ExpectTensorFloatEqual(inputs[2 * rank]->grad(), 0.0f);
+    ExpectTensorFloatEqual(inputs[2 * rank + 1]->grad(), {3, 3});
+  }
+}
+
+TEST(CollectiveGradientTest, MissingShardMatchesPromotedGradientDtype) {
+  const std::vector<int64_t> shape{2};
+  autograd::comm::OutputGradients outputs;
+  outputs.Record({std::make_shared<Tensor>(shape, DataType::kBFLOAT16),
+                  std::make_shared<Tensor>(shape, DataType::kBFLOAT16)});
+  auto dy = std::make_shared<Tensor>(shape, DataType::kFLOAT32);
+  dy->Fill(2.0f);
+  auto gradients = outputs.Materialize({nullptr, dy}, 1);
+  ExpectTensorFloatEqual(gradients[0], {0, 0});
+  EXPECT_EQ(gradients[1].get(), dy.get());
+}
 
 TEST(CollectiveLayoutDeathTest, ChecksViewSizesBeforeCommunication) {
   InitializeFakeBackend();
