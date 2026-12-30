@@ -1,20 +1,95 @@
 #include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train {
+namespace {
+
+// The two channels are views into an interleaved Q or K head. Widen them
+// while reading, instead of casting each component once for each product.
+class InterleavedRotary final : public autograd::Function {
+ public:
+  static constexpr char kType[] = "InterleavedRotaryFunction";
+  using Tensors = std::vector<std::shared_ptr<Tensor>>;
+
+  InterleavedRotary() : Function(kType) {}
+
+  Tensors Forward(const Tensors &inputs) override {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {inputs[0]->GetDevice().type(), "InterleavedRotary"}, inputs[0],
+        inputs[1], false)};
+  }
+
+  void SetupContext(const Tensors &inputs, const Tensors &) override {
+    // The input gradient only uses the rotation. Do not pin QKV storage.
+    ctx_.SaveForBackward({inputs[1]});
+  }
+
+  Tensors Backward(const Tensors &grads) override {
+    auto grad = grads.at(0);
+    if (grad->Dtype() != DataType::kFLOAT32 &&
+        grad->Dtype() != DataType::kBFLOAT16) {
+      grad = std::make_shared<Tensor>(grad->To(DataType::kFLOAT32));
+    }
+    const auto saved = ctx_.GetSavedTensors();
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {grad->GetDevice().type(), "InterleavedRotary"}, grad,
+                saved.at(0), true),
+            nullptr};
+  }
+};
+
+bool CanRotatePairs(const Tensor &x, const Tensor &freqs) {
+  const auto &s = x.Dims();
+  const auto &f = freqs.Dims();
+  return x.GetDevice().IsCUDA() && x.GetDevice() == freqs.GetDevice() &&
+         x.Dtype() == DataType::kBFLOAT16 &&
+         freqs.Dtype() == DataType::kFLOAT32 && !freqs.requires_grad() &&
+         freqs.IsContiguous() && s.size() == 4 && f.size() == 3 && s[0] > 0 &&
+         s[0] <= 65535 && s[1] > 0 && s[1] <= 65535 && s[2] > 0 && s[3] > 0 &&
+         s[3] % 2 == 0 && s[2] <= std::numeric_limits<int>::max() / s[3] &&
+         f[0] == s[1] && f[1] == s[3] / 2 && f[2] == 2;
+}
+
+bool AllowRotaryFusion(Device::DeviceType device) {
+  const auto &feedback = utils::StrideFeedback::Instance();
+  if (!feedback.AcceptsStridedForward(InterleavedRotary::kType, device) ||
+      !feedback.AcceptsStridedBackward(InterleavedRotary::kType, device) ||
+      !feedback.AcceptsStridedForward("MulFunction", device)) {
+    return false;
+  }
+  // A request to inspect an operation in the original graph must not be
+  // hidden by fusion. Unrelated per-operator overrides can stay active.
+  const auto forced = feedback.fallback_ops();
+  return forced.empty() ||
+         (!forced.contains("AddFunction") && !forced.contains("SubFunction") &&
+          !forced.contains("StackFunction") &&
+          !forced.contains("NoOpFunction") &&
+          !forced.contains("SplitFunction") &&
+          !forced.contains("SliceFunction"));
+}
+}  // namespace
+
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {
@@ -46,6 +121,14 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
+  if (rotary_interleaved && CanRotatePairs(*xq, *freqs_cis) &&
+      CanRotatePairs(*xk, *freqs_cis) &&
+      AllowRotaryFusion(xq->GetDevice().type())) {
+    auto rotate_pairs = [&](const std::shared_ptr<Tensor> &x) {
+      return std::make_shared<InterleavedRotary>()->Apply({x, freqs_cis})[0];
+    };
+    return {rotate_pairs(xq), rotate_pairs(xk)};
+  }
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];

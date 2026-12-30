@@ -15,6 +15,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/matmul.h"
@@ -416,6 +417,57 @@ TEST_P(TensorOpTest, MulReadsStridedInputsAndReducesBroadcastGradient) {
     result->Backward(gradient);
     test::ExpectTensorFloatEqual(left->grad(), {2, 2, 2, 3, 3, 3});
     test::ExpectTensorFloatEqual(right->grad(), {6, 0, 15, 0});
+  }
+}
+
+TEST_P(TensorOpTest, MulBF16StepTwoBroadcastMatchesContiguous) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA mixed-precision strided multiplication";
+  }
+  // Skip a head, then take the even/odd components. Nine heads give a
+  // partial final block, and the last odd component ends at the storage edge.
+  std::vector<float> values(2 * 3 * 10 * 64);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = (static_cast<float>(i % 509) - 254.0f) / 31.0f;
+  }
+  auto source = std::make_shared<Tensor>(values.data(),
+                                         std::vector<int64_t>{2, 3, 10, 64},
+                                         DataType::kFLOAT32, device);
+  auto table =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{1, 3, 1, 66},
+                               DataType::kFLOAT32, device);
+  auto packed = std::make_shared<Tensor>(source->To(DataType::kBFLOAT16));
+  using Ptr = std::shared_ptr<Tensor>;
+  auto run = [](const Ptr &x, const Ptr &freq, const Ptr &dy) {
+    auto mul = std::make_shared<autograd::Mul>();
+    auto y = mul->Apply({x->Detach()->RequiresGrad(), freq})[0];
+    // Inspect the FP32 gradient before accumulation into a BF16 leaf.
+    const auto grads = mul->Backward({dy});
+    EXPECT_EQ(grads.at(1), nullptr);
+    return std::vector<Ptr>{y, grads.at(0)};
+  };
+  for (int parity : {0, 1}) {
+    auto x = packed->Narrow(2, 1, 9)->Slice(3, parity, 64, 2);
+    auto freq = table->Slice(3, 2 + parity, 66, 2);
+    auto dy = source->Narrow(2, 1, 9)->Slice(3, 1 - parity, 64, 2);
+    const auto actual = run(x, freq, dy);
+    const auto dense =
+        run(x->Contiguous(), freq->Contiguous(), dy->Contiguous());
+    for (size_t i = 0; i < actual.size(); ++i) {
+      ASSERT_TRUE(actual[i] && dense[i]);
+      ASSERT_EQ(actual[i]->Dims(), x->Dims());
+      ASSERT_EQ(dense[i]->Dims(), x->Dims());
+      ASSERT_EQ(actual[i]->Dtype(), DataType::kFLOAT32);
+      ASSERT_EQ(dense[i]->Dtype(), DataType::kFLOAT32);
+      const auto a = actual[i]->To(Device());
+      const auto b = dense[i]->To(Device());
+      core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+      const auto *data = static_cast<const float *>(a.DataPtr());
+      EXPECT_TRUE(std::equal(data, data + a.NumElements(),
+                             static_cast<const float *>(b.DataPtr())))
+          << "parity " << parity << ", result " << i;
+    }
   }
 }
 

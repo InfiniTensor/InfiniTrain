@@ -420,6 +420,63 @@ __global__ void BinaryForwardFloat4DBcast02Vec4Kernel(
   }
 }
 
+// Read one component of interleaved BF16 pairs, e.g. RoPE even/odd views.
+// Widen on load so the broadcast product does not need a dense FP32 input.
+__global__ void MulStridedStep2BF16FloatKernel(
+    const nv_bfloat16 *__restrict__ a, const float *__restrict__ b,
+    float *__restrict__ output, int64_t width, int64_t channel_mask,
+    int64_t a_batch, int64_t a_time, int64_t b_time, int64_t b_channel) {
+  const int64_t col =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= width) {
+    return;
+  }
+  const int64_t batch = blockIdx.z;
+  const int64_t t = blockIdx.y;
+  // DataPtr already includes the storage offset. Scalar loads never read
+  // a neighboring component outside the view, even at the end of storage.
+  const float x = Cast<float>(a[batch * a_batch + t * a_time + 2 * col]);
+  const float y = b[t * b_time + (col & channel_mask) * b_channel];
+  output[(batch * gridDim.y + t) * width + col] = Mul(x, y);
+}
+
+std::shared_ptr<Tensor> TryMulStridedStep2BF16Float(
+    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  if (a->Dtype() != DataType::kBFLOAT16 || b->Dtype() != DataType::kFLOAT32 ||
+      !a->GetDevice().IsCUDA() || a->GetDevice() != b->GetDevice()) {
+    return nullptr;
+  }
+  const auto &x = a->Dims();
+  const auto &y = b->Dims();
+  const auto &sa = a->Strides();
+  const auto &sb = b->Strides();
+  // [B,T,H,D] * [1,T,1,D]. Only H and D are collapsed. Both outer
+  // strides may be padded, and the frequency table may itself be a view.
+  if (x.size() != 4 || y.size() != 4 || y[0] != 1 || y[1] != x[1] ||
+      y[2] != 1 || y[3] != x[3] || x[0] <= 0 || x[0] > 65535 || x[1] <= 0 ||
+      x[1] > 65535 || x[2] <= 0 || x[3] <= 0 ||
+      x[2] > std::numeric_limits<int>::max() / x[3] ||
+      (x[3] & (x[3] - 1)) != 0 || sa[3] != 2 || sa[2] != 2 * x[3]) {
+    return nullptr;
+  }
+  const auto device = a->GetDevice();
+  auto output = std::make_shared<Tensor>(x, DataType::kFLOAT32, device);
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  const int64_t width = x[2] * x[3];
+  constexpr int kBlock = 256;
+  const dim3 grid((width + kBlock - 1) / kBlock, x[1], x[0]);
+  MulStridedStep2BF16FloatKernel<<<grid, kBlock, 0, stream>>>(
+      static_cast<const nv_bfloat16 *>(a->DataPtr()),
+      static_cast<const float *>(b->DataPtr()),
+      static_cast<float *>(output->DataPtr()), width, x[3] - 1, sa[0], sa[1],
+      sb[1], sb[3]);
+  CUDA_CHECK(cudaGetLastError());
+  return output;
+}
+
 // Fast path backward: no broadcast, contiguous — skip CalcOffset entirely
 template <typename T, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernelNoBroadcastFast(
@@ -2343,6 +2400,9 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> SubBackward(
 
 std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
+  if (auto product = TryMulStridedStep2BF16Float(a, b)) {
+    return product;
+  }
   DISPATCH(a->Dtype(),
            return BinaryForward(
                a, b, [] __device__(auto x, auto y) { return Mul(x, y); });
