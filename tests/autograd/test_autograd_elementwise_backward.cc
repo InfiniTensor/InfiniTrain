@@ -1,9 +1,13 @@
-#include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -14,6 +18,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 #include "tests/common/test_utils.h"
 
@@ -35,7 +40,7 @@ void ExpectExpGradient(const std::shared_ptr<Tensor> &actual,
   core::GetDeviceGuardImpl(actual->GetDevice().type())
       ->SynchronizeDevice(actual->GetDevice());
   const auto *actual_data = static_cast<const float *>(actual_cpu.DataPtr());
-  for (size_t idx = 0; idx < input_values.size(); ++idx) {
+  for (std::size_t idx = 0; idx < input_values.size(); ++idx) {
     const float expected = grad_values[idx] * std::exp(input_values[idx]);
     EXPECT_NEAR(actual_data[idx], expected, 1e-5f)
         << "Mismatch at index " << idx;
@@ -117,6 +122,61 @@ TEST_P(AutogradElementwiseBackwardTest, SwiGLUAutocastBackward) {
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 2e-3f);
 }
 
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUPackedMatchesOffsetViews) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Checks the CUDA packed and scalar paths";
+  }
+  // 257 packs leave a partial block. Vary gate, up and gradient values
+  // independently to detect row, column or half-row indexing mistakes.
+  constexpr int64_t kHidden = 1028;
+  constexpr int64_t kRows = 3;
+  auto make = [device](int64_t width, DataType type, int64_t offset) {
+    const int64_t count = kRows * width;
+    std::vector<float> values(count + offset);
+    for (int64_t i = 0; i < count; ++i) {
+      values[i + offset] =
+          static_cast<float>((i * 17 + width) % 97 - 48) / 13.0f;
+    }
+    auto flat = std::make_shared<Tensor>(values.data(),
+                                         std::vector<int64_t>{count + offset},
+                                         DataType::kFLOAT32, device);
+    if (type == DataType::kBFLOAT16) {
+      flat = std::make_shared<Tensor>(flat->To(type));
+    }
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    return flat->Narrow(0, offset, count)->View({kRows, width});
+  };
+  auto same = [device](const std::shared_ptr<Tensor> &a,
+                       const std::shared_ptr<Tensor> &b) {
+    ASSERT_EQ(a->Dims(), b->Dims());
+    ASSERT_EQ(a->Dtype(), b->Dtype());
+    auto lhs = a->To(Device());
+    auto rhs = b->To(Device());
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    EXPECT_EQ(std::memcmp(lhs.DataPtr(), rhs.DataPtr(), lhs.SizeInBytes()), 0);
+  };
+  for (auto input_type : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    for (auto grad_type : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+      const auto x = make(2 * kHidden, input_type, 0);
+      const auto dy = make(kHidden, grad_type, 0);
+      const auto x_offset = make(2 * kHidden, input_type, 1);
+      const auto dy_offset = make(kHidden, grad_type, 1);
+      ASSERT_EQ(x_offset->StorageOffset(), 1u);
+      ASSERT_EQ(dy_offset->StorageOffset(), 1u);
+      auto packed = std::make_shared<autograd::SwiGLU>();
+      auto scalar = std::make_shared<autograd::SwiGLU>();
+      same(packed->Apply({x}).at(0), scalar->Apply({x_offset}).at(0));
+      auto grad = packed->Backward({dy}).at(0);
+      EXPECT_EQ(grad->Dtype(), PromoteDataTypes(input_type, grad_type));
+      same(grad, scalar->Backward({dy}).at(0));
+      auto offset_grad = std::make_shared<autograd::SwiGLU>();
+      offset_grad->Apply({x});
+      same(grad, offset_grad->Backward({dy_offset}).at(0));
+    }
+  }
+}
+
 TEST_P(AutogradElementwiseBackwardTest, AddBackward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);
@@ -133,6 +193,117 @@ TEST_P(AutogradElementwiseBackwardTest, AddBackward) {
   ASSERT_EQ(grad_inputs.size(), 2);
   EXPECT_NE(grad_inputs[0].get(), grad_inputs[1].get());
   EXPECT_NE(grad_inputs[0]->DataPtr(), grad_inputs[1]->DataPtr());
+}
+
+TEST_P(AutogradElementwiseBackwardTest, MixedResidualAddMatchesPromotion) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA FP32 and BF16 residual addition";
+  }
+  auto &feedback = utils::StrideFeedback::Instance();
+  struct Restore {
+    utils::StrideFeedback &fb;
+    utils::StrideFallbackMode mode;
+    std::unordered_set<std::string> ops;
+    bool enabled;
+    ~Restore() {
+      fb.SetFallbackMode(mode);
+      fb.SetFallbackOps(std::move(ops));
+      fb.SetEnabled(enabled);
+    }
+  } restore{feedback, feedback.fallback_mode(), feedback.fallback_ops(),
+            feedback.enabled()};
+  feedback.SetFallbackMode(utils::StrideFallbackMode::kNone);
+  feedback.SetEnabled(true);
+
+  constexpr int64_t count = 1027;
+  std::vector<float> data(count + 8);
+  for (int64_t i = 0; i < count + 8; ++i) {
+    data[i] = static_cast<float>(i % 509 - 257) / 31.0f;
+  }
+  auto base = std::make_shared<Tensor>(
+      data.data(), std::vector<int64_t>{count + 8}, DataType::kFLOAT32, device);
+  auto packed = std::make_shared<Tensor>(base->To(DataType::kBFLOAT16));
+  auto dy = base->Narrow(0, 0, count);
+  using Ptr = std::shared_ptr<Tensor>;
+  auto run = [&](const Ptr &left, const Ptr &right,
+                 std::unordered_set<std::string> disabled) {
+    feedback.SetFallbackOps(std::move(disabled));
+    feedback.ResetStats();
+    auto add = std::make_shared<autograd::Add>();
+    auto sum = add->Apply({left->Detach()->RequiresGrad(),
+                           right->Detach()->RequiresGrad()})
+                   .at(0);
+    auto grads = add->Backward({dy});
+    return std::vector<Ptr>{sum, grads.at(0), grads.at(1)};
+  };
+  auto used_mixed = [&] {
+    const auto events = feedback.SnapshotRecords();
+    return std::any_of(events.begin(), events.end(), [](const auto &e) {
+      return e.op_type == "AddFunction" && e.reason == "mixed_residual_add";
+    });
+  };
+  // Aligned vector loads with a three-element tail, then misaligned slices.
+  for (int64_t offset : {4, 1}) {
+    auto x = base->Narrow(0, offset, count);
+    auto y = packed->Narrow(0, 2 * offset, count);
+    for (bool reverse : {false, true}) {
+      const auto &a = reverse ? y : x;
+      const auto &b = reverse ? x : y;
+      const auto expected =
+          run(a, b, {reverse ? "AddFunction" : "MixedResidualAdd"});
+      EXPECT_FALSE(used_mixed());
+      const auto actual = run(a, b, {});
+      EXPECT_TRUE(used_mixed());
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(actual[i] && expected[i]);
+        ASSERT_EQ(actual[i]->Dtype(), DataType::kFLOAT32);
+        ASSERT_EQ(expected[i]->Dtype(), DataType::kFLOAT32);
+        ASSERT_EQ(actual[i]->Dims(), dy->Dims());
+        ASSERT_EQ(expected[i]->Dims(), dy->Dims());
+        const auto got = actual[i]->To(Device());
+        const auto want = expected[i]->To(Device());
+        core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+        ASSERT_EQ(
+            std::memcmp(got.DataPtr(), want.DataPtr(), count * sizeof(float)),
+            0)
+            << "offset=" << offset << ", reverse=" << reverse
+            << ", index=" << i;
+      }
+    }
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, BroadcastBiasGradientInRowOrder) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Checks the CUDA reduction order";
+  }
+  // Both aligned and odd widths must reduce the same way across CUDA blocks.
+  for (const int64_t width : {128, 129}) {
+    const std::vector<int64_t> dims{4, 64, width};
+    std::vector<float> values(256 * width);
+    std::vector<float> sums(width, 0.0f);
+    for (int64_t i = 0; i < 256 * width; ++i) {
+      values[i] = static_cast<float>((i * 17) % 31 - 13) / 23.0f;
+      sums[i % width] += values[i];
+    }
+    auto a =
+        std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice(), true);
+    auto b = std::make_shared<Tensor>(std::vector<int64_t>{width},
+                                      DataType::kFLOAT32, GetDevice(), true);
+    a->Fill(0.0f);
+    b->Fill(0.0f);
+    auto grad = std::make_shared<Tensor>(values.data(), dims,
+                                         DataType::kFLOAT32, GetDevice());
+    for (int repeat = 0; repeat < 3; ++repeat) {
+      auto add = std::make_shared<autograd::Add>();
+      auto output = add->Apply({a, b});
+      auto gradients = add->Backward({grad});
+      ASSERT_EQ(gradients.size(), 2);
+      test::ExpectTensorNear(gradients[0], values, 0.0f);
+      test::ExpectTensorNear(gradients[1], sums, 0.0f);
+    }
+  }
 }
 
 TEST_P(AutogradElementwiseBackwardTest, SubBackward) {
@@ -251,6 +422,44 @@ TEST_P(AutogradElementwiseBackwardTest,
   EXPECT_EQ(grad_inputs.size(), 2);
   EXPECT_EQ(grad_inputs[0]->Dims(), (std::vector<int64_t>{512, 8192}));
   EXPECT_EQ(grad_inputs[1]->Dims(), (std::vector<int64_t>{8192}));
+  if (GetDevice().type() == Device::DeviceType::kCUDA) {
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(grad_inputs[1]->To(DataType::kFLOAT32)),
+        1024.0f, 0.0f);
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, BFloat16RowScaleAccumulatesInFloat) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Checks the CUDA reduction order";
+  }
+  for (const int64_t rows : {1, 3}) {
+    const std::vector<int64_t> dims{rows, 1040};
+    auto a =
+        std::make_shared<Tensor>(dims, DataType::kBFLOAT16, GetDevice(), true);
+    auto b = std::make_shared<Tensor>(std::vector<int64_t>{rows, 1},
+                                      DataType::kBFLOAT16, GetDevice(), true);
+    a->Fill(1.0f);
+    b->Fill(2.0f);
+    std::vector<float> values(rows * 1040, 1.0f);
+    for (int64_t row = 0; row < rows; ++row) {
+      // A large first term makes early BF16 rounding lose small contributions.
+      values[row * 1040] = 4096.0f * static_cast<float>(row + 1);
+    }
+    auto fp32 = std::make_shared<Tensor>(values.data(), dims,
+                                         DataType::kFLOAT32, GetDevice());
+    auto grad = std::make_shared<Tensor>(fp32->To(DataType::kBFLOAT16));
+    auto mul = std::make_shared<autograd::Mul>();
+    auto output = mul->Apply({a, b});
+    auto gradients = mul->Backward({grad});
+    ASSERT_EQ(gradients.size(), 2);
+    // 4096, 8192 or 12288 plus 1039, rounded to BF16 only once.
+    std::vector<float> expected{5120.0f, 9216.0f, 13312.0f};
+    expected.resize(rows);
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(gradients[1]->To(DataType::kFLOAT32)),
+        expected, 0.0f);
+  }
 }
 
 TEST_P(AutogradElementwiseBackwardTest, DivBackward) {

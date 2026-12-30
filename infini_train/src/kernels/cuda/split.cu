@@ -6,29 +6,26 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 
 namespace infini_train::kernels::cuda {
 template <typename T>
 __global__ void SplitForwardKernel(const T *input, T *output, int64_t N,
                                    int64_t H_in, int64_t H_out, int64_t W,
                                    int64_t start_idx) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = N * H_out * W;
-
-  if (idx < total) {
-    int w = idx % W;
-    int h = (idx / W) % H_out;
-    int n = idx / (H_out * W);
-
-    int input_h = h + start_idx;
-    int input_idx = n * H_in * W + input_h * W + w;
-    int output_idx = n * H_out * W + h * W + w;
-
-    output[output_idx] = input[input_idx];
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= N * H_out * W) {
+    return;
   }
+
+  const int64_t row = idx / (H_out * W);
+  const int64_t col = idx % (H_out * W);
+  output[idx] = input[(row * H_in + start_idx) * W + col];
 }
 
 std::vector<std::shared_ptr<Tensor>> SplitForward(
@@ -42,11 +39,11 @@ std::vector<std::shared_ptr<Tensor>> SplitForward(
   auto dtype = input->Dtype();
 
   const int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
                       std::multiplies<int64_t>());
   const int64_t W =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   const int64_t H_in = input_dims[dim];
 
   for (int64_t start = 0; start < H_in; start += split_size) {
@@ -57,7 +54,12 @@ std::vector<std::shared_ptr<Tensor>> SplitForward(
     auto output =
         std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
-    int64_t total = N * H_out * W;
+    if (output->NumElements() == 0) {
+      outputs.push_back(std::move(output));
+      continue;
+    }
+
+    const int64_t total = N * H_out * W;
     int threads_per_block = 256;
     int num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
@@ -88,7 +90,8 @@ __global__ void SplitBackwardKernel(const T *const *grad_outputs, T *grad_input,
                                     int64_t N, int64_t H_in, int64_t W,
                                     int64_t split_size, int64_t num_splits,
                                     const int64_t *H_outs) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = N * H_in * W;
   if (idx >= total) {
     return;
@@ -115,6 +118,41 @@ __global__ void SplitBackwardKernel(const T *const *grad_outputs, T *grad_input,
   grad_input[(n * H_in + h) * W + w] = value;
 }
 
+// Keep common attention splits entirely in kernel parameters. Each source
+// has its own strides: a transposed head gradient needs no staging copy.
+template <typename T>
+struct SplitSource {
+  const T *data;
+  StridedIndex layout;
+
+  __device__ __forceinline__ T Read(int64_t linear) const {
+    return data[layout.Offset(linear)];
+  }
+};
+
+template <typename T>
+__global__ void JoinSplitRowsKernel(SplitSource<T> first, SplitSource<T> second,
+                                    SplitSource<T> third, T *output,
+                                    int64_t rows, int64_t width, int64_t part,
+                                    int64_t middle) {
+  const int64_t col =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= width) {
+    return;
+  }
+  for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+    T value;
+    if (col < part) {
+      value = first.Read(row * part + col);
+    } else if (col < part + middle) {
+      value = second.Read(row * middle + col - part);
+    } else {
+      value = third.Read(row * (width - part - middle) + col - part - middle);
+    }
+    output[row * width + col] = value;
+  }
+}
+
 template <typename T>
 std::shared_ptr<Tensor> LaunchSplitBackward(
     const std::vector<int64_t> &input_dims, int64_t split_size, int dim,
@@ -127,14 +165,14 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
   auto dtype = grad->Dtype();
   auto grad_input =
       std::make_shared<Tensor>(input_dims, dtype, grad->GetDevice());
-  // Keep initialization: defensive early returns in SplitBackwardKernel can
-  // leave elements unwritten.
-  grad_input->Fill(0.0);
+  if (grad_input->NumElements() == 0) {
+    return grad_input;
+  }
 
-  int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                              std::multiplies<int64_t>());
-  int64_t W = std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                              std::multiplies<int64_t>());
+  int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim,
+                              int64_t{1}, std::multiplies<int64_t>());
+  int64_t W = std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                              int64_t{1}, std::multiplies<int64_t>());
   int64_t H_in = input_dims[dim];
   int64_t num_splits = grad_outputs.size();
 
@@ -143,11 +181,46 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  // init the array of grad_output ptrs
+  if (num_splits == 2 || num_splits == 3) {
+    // A packed GQA gradient has widths Q, K, K. The middle source may
+    // therefore be narrower than the first even when a third is present.
+    const int64_t middle = grad_outputs[1]->Dims().at(dim);
+    CHECK_EQ(grad->Dims().at(dim), split_size);
+    CHECK_EQ(H_in - split_size - middle,
+             num_splits == 3 ? grad_outputs[2]->Dims().at(dim) : 0);
+    constexpr int kThreads = 256;
+    const auto width = H_in * W;
+    const dim3 grid((width + kThreads - 1) / kThreads,
+                    std::min<int64_t>(N, 65535));
+    auto sources = grad_outputs;
+    auto make_source = [&](int i) {
+      const auto layout = PrepareStridedIndex(sources[i], "SplitBackward");
+      return SplitSource<T>{static_cast<const T *>(sources[i]->DataPtr()),
+                            layout};
+    };
+    const auto first = make_source(0);
+    const auto second = make_source(1);
+    const auto third = num_splits == 3 ? make_source(2) : SplitSource<T>{};
+    JoinSplitRowsKernel<<<grid, kThreads, 0, stream>>>(
+        first, second, third, static_cast<T *>(grad_input->DataPtr()), N, width,
+        split_size * W, middle * W);
+    CUDA_CHECK(cudaGetLastError());
+    return grad_input;
+  }
+  // The general pointer-table kernel expects dense inputs.
+  grad_input->Fill(0.0);
+  auto sources = grad_outputs;
   std::vector<const T *> host_grad_output_ptrs;
-  for (const auto &grad_output : grad_outputs) {
-    host_grad_output_ptrs.push_back(
-        static_cast<const T *>(grad_output->DataPtr()));
+  for (auto &source : sources) {
+    if (!source->IsContiguous()) {
+      utils::StrideFeedback::Instance().Record(
+          "SplitBackward", "kernel", device.type(),
+          utils::StrideSupportStatus::kMaterializedFallback,
+          "general_split_requires_dense", source->Dims(), source->Strides(),
+          source->StorageOffset());
+      source = source->Detach()->Contiguous();
+    }
+    host_grad_output_ptrs.push_back(static_cast<const T *>(source->DataPtr()));
   }
 
   void *device_ptr;
@@ -164,7 +237,7 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
 
   // init H_out for each split
   std::vector<int64_t> H_outs(num_splits);
-  for (int i = 0; i < num_splits; ++i) {
+  for (int64_t i = 0; i < num_splits; ++i) {
     H_outs[i] = std::min(split_size, H_in - i * split_size);
   }
 

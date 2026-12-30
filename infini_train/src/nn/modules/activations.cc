@@ -4,7 +4,10 @@
 #include <memory>
 #include <vector>
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/activations.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/tensor.h"
 
@@ -16,7 +19,13 @@ std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
 
 std::vector<std::shared_ptr<Tensor>> NewGELU::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
-  auto &input = x[0];
+  const auto &input = x[0];
+  if (input->GetDevice().type() == Device::DeviceType::kCUDA &&
+      (input->Dtype() == DataType::kFLOAT32 ||
+       (input->Dtype() == DataType::kBFLOAT16 &&
+        GetCurrentAutocastContext().enabled))) {
+    return std::make_shared<autograd::NewGELU>()->Apply(x);
+  }
   return {
       0.5 * input *
       (1.0 + function::Tanh(std::sqrt(2.0 / M_PI) *

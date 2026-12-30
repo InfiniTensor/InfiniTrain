@@ -60,7 +60,7 @@ inline constexpr std::array kFP32Ops = {
     "Exp",        "Log",          "Sqrt",
     "Reciprocal", "Rsqrt",        "Prod",
     "Pow",        "CrossEntropy", "VocabParallelCrossEntropy",
-    "LayerNorm"};
+    "LayerNorm",  "RMSNorm"};
 
 // Mapping from operation names to their cast policies. This is the primary
 // construct that is used in autocasting. The op names should match the ones
@@ -94,6 +94,7 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"CrossEntropy", CastPolicy::kFP32},
         {"VocabParallelCrossEntropy", CastPolicy::kFP32},
         {"LayerNorm", CastPolicy::kFP32},
+        {"RMSNorm", CastPolicy::kFP32},
 };
 
 inline DataType GetDefaultAutocastDtype(Device::DeviceType device_type) {
@@ -161,6 +162,14 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
+              // Only values participate in autocast. Tensor::To also converts
+              // an existing leaf gradient, which can be as large as the model
+              // when accumulating several microbatches.
+              if (arg->grad()) {
+                auto values = arg->Detach();
+                values->set_requires_grad(arg->requires_grad());
+                arg = std::move(values);
+              }
               arg = std::make_shared<Tensor>(arg->To(target_dtype));
             }
           }

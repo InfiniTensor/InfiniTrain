@@ -23,6 +23,22 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
 std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
                                       int64_t n_rep);
 
+// Unscaled [B, H, T, S] scores for query and key tensors in head-major order.
+std::shared_ptr<Tensor> QueryKeyScores(const std::shared_ptr<Tensor> &q,
+                                       const std::shared_ptr<Tensor> &k,
+                                       int64_t n_rep);
+
+// [B, H, T, S] times shared values [B, G, S, D] -> dense [B, T, H, D].
+std::shared_ptr<Tensor> AttentionValues(const std::shared_ptr<Tensor> &prob,
+                                        const std::shared_ptr<Tensor> &v,
+                                        int64_t n_rep);
+
+// Apply an attention scale and a fixed, broadcast mask before the last-axis
+// softmax. Unsupported layouts keep the original three autograd operations.
+std::shared_ptr<Tensor> ScaledMaskedSoftmax(
+    const std::shared_ptr<Tensor> &scores, const std::shared_ptr<Tensor> &mask,
+    float scale);
+
 // num_gqa_groups is the number of KV heads/groups.
 std::shared_ptr<Tensor> ScaledDotProductAttention(
     const std::shared_ptr<Tensor> &q, const std::shared_ptr<Tensor> &k,

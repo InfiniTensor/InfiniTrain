@@ -5,6 +5,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -567,6 +568,15 @@ void Mul::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
+  // A constant FP32 multiplier determines the compute dtype and the
+  // derivative by itself. Retaining a RoPE input view would pin all of QKV.
+  const auto &needs = ctx_.needs_input_grad();
+  if (a->GetDevice().type() == Device::DeviceType::kCUDA && needs.size() == 2 &&
+      needs[0] && !needs[1] && b->Dtype() == DataType::kFLOAT32 &&
+      (a->Dtype() == DataType::kFLOAT32 || a->Dtype() == DataType::kBFLOAT16)) {
+    ctx_.SaveForBackward({nullptr, b});
+    return;
+  }
   ctx_.SaveForBackward({a, b});
 }
 
@@ -580,6 +590,25 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  if (!a) {
+    auto upstream = grad_output;
+    if (upstream->Dtype() != b->Dtype()) {
+      upstream = std::make_shared<Tensor>(upstream->To(b->Dtype()));
+    }
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device, "MulForward"}, upstream, b),
+            nullptr};
+  }
+  // A constant broadcast factor (e.g. a strided RoPE frequency) needs no
+  // reduction. Its product with the upstream gradient is already grad_a.
+  const auto &needs = ctx_.needs_input_grad();
+  if (device == Device::DeviceType::kCUDA && needs.size() == 2 && needs[0] &&
+      !needs[1] && grad_output->Dims() == a->Dims() &&
+      grad_output->Dtype() == PromoteDataTypes(a->Dtype(), b->Dtype())) {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device, "MulForward"}, grad_output, b),
+            nullptr};
+  }
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(

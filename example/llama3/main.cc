@@ -35,6 +35,9 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/checkpoint/checkpoint_manager.h"
+#ifdef USE_CUDA
+#include "infini_train/include/core/runtime/cuda_blas.h"
+#endif
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/device.h"
@@ -667,6 +670,10 @@ void Train(const nn::parallel::Rank &rank) {
         LOG(INFO) << "Rank " << rank.GlobalRank()
                   << ": finish model forward, start loss forward";
         auto loss = (*loss_fn)({logits, y})[0];
+        // The loss node retains logits for its backward. Drop the caller's
+        // reference so the vocabulary buffer can be freed before earlier
+        // layers.
+        logits.reset();
         // FIXME(jym): verify gradient accumulation precision
         loss = loss / grad_accum_steps;
 
@@ -847,6 +854,13 @@ int main(int argc, char *argv[]) {
                             FLAGS_nthread_per_process);
     Train(rank);
   }
+
+#ifdef USE_CUDA
+  // All training threads have joined and the CUDA runtime is still available.
+  if (Device::ParseType(FLAGS_device).value() == Device::DeviceType::kCUDA) {
+    core::cuda::ReleaseIdleBlasHandles();
+  }
+#endif
 
   gflags::ShutDownCommandLineFlags();
   google::ShutdownGoogleLogging();

@@ -13,6 +13,7 @@
 
 #include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -73,6 +74,36 @@ TEST_P(TransformerModuleTest, Embedding) {
   auto output = (*embedding)({input});
   EXPECT_EQ(output.size(), 1);
   EXPECT_EQ(output[0]->Dims(), (std::vector<int64_t>{2, 16, 128}));
+}
+
+TEST_P(TransformerModuleTest, EmbeddingRepeatedIdsAccumulateInInputOrder) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Checks the CUDA reduction order";
+  }
+  constexpr int kWidth = 65;
+  Tensor host_ids({8, 64}, DataType::kINT64);
+  auto *ids = static_cast<int64_t *>(host_ids.DataPtr());
+  std::vector<float> values(512 * kWidth);
+  std::vector<float> expected(7 * kWidth, 0.0f);
+  for (int i = 0; i < 512; ++i) {
+    ids[i] = i % 4 == 2 ? 5 : 2;
+    for (int j = 0; j < kWidth; ++j) {
+      float value = static_cast<float>((i * 17 + j) % 31 - 13) / 23.0f;
+      values[i * kWidth + j] = value;
+      expected[ids[i] * kWidth + j] += value;
+    }
+  }
+  auto input = std::make_shared<Tensor>(host_ids.To(GetDevice()));
+  auto grad = std::make_shared<Tensor>(values.data(),
+                                       std::vector<int64_t>{8, 64, kWidth},
+                                       DataType::kFLOAT32, GetDevice());
+  for (int repeat = 0; repeat < 3; ++repeat) {
+    auto embedding = std::make_shared<nn::Embedding>(7, kWidth, GetDevice());
+    auto output = (*embedding)({input});
+    output[0]->Backward(grad);
+    auto weight = embedding->parameter(nn::Embedding::kParamWeightName);
+    test::ExpectTensorNear(weight->grad(), expected, 0.0f);
+  }
 }
 
 TEST_P(TransformerModuleTest, LayerNorm) {

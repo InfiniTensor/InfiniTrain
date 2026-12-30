@@ -31,6 +31,9 @@
 #endif
 
 #include "infini_train/include/autocast.h"
+#ifdef USE_CUDA
+#include "infini_train/include/core/runtime/cuda_blas.h"
+#endif
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/device.h"
@@ -293,6 +296,10 @@ void Train(const nn::parallel::Rank &rank) {
         auto logits = (*model)({x})[0];
         auto loss =
             (*loss_fn)({logits, y})[0] / static_cast<float>(grad_accum_steps);
+        // The loss node retains logits for its backward. Drop the caller's
+        // reference so the vocabulary buffer can be freed before earlier
+        // layers.
+        logits.reset();
         autocast_guard.Disable();
         loss->Backward();
         // Defer the loss D2H copy until after backward; reading it earlier
@@ -429,6 +436,13 @@ int main(int argc, char *argv[]) {
       INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS &&
       Device::ParseType(FLAGS_device).value() ==
           Device::DeviceType::kPrivateUse1;
+#endif
+
+#ifdef USE_CUDA
+  // All training threads have joined and the CUDA runtime is still available.
+  if (Device::ParseType(FLAGS_device).value() == Device::DeviceType::kCUDA) {
+    core::cuda::ReleaseIdleBlasHandles();
+  }
 #endif
 
   gflags::ShutDownCommandLineFlags();

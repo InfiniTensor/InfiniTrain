@@ -1,7 +1,10 @@
 #include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -12,6 +15,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -531,23 +535,149 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
   return grad_input;
 }
 
+namespace {
+
+template <typename T, int N>
+struct __align__(sizeof(T) * N) RepeatAlignedVec {
+  T val[N];
+};
+
+bool TryScaleRepeatLayout(const StridedIndex &layout, int vec_size,
+                          StridedIndex *vec_layout) {
+  if (layout.rank == 0) {
+    *vec_layout = StridedIndex{};
+    return true;
+  }
+  const int last = layout.rank - 1;
+  if (layout.strides[last] != 1 || (layout.sizes[last] % vec_size) != 0) {
+    return false;
+  }
+  for (int d = 0; d < last; ++d) {
+    if ((layout.strides[d] % vec_size) != 0) {
+      return false;
+    }
+  }
+  *vec_layout = layout;
+  vec_layout->sizes[last] /= vec_size;
+  if (vec_layout->use_fast_divmod) {
+    vec_layout->divmod[last].Init(
+        static_cast<uint32_t>(vec_layout->sizes[last]));
+  }
+  for (int d = 0; d < last; ++d) {
+    vec_layout->strides[d] /= vec_size;
+  }
+  return true;
+}
+
+}  // namespace
+
+template <typename T, int VecSize>
+__global__ void RepeatInterleaveForwardVecKernel(
+    const T *__restrict__ input, T *__restrict__ output, int64_t dim_size,
+    int64_t inner_vecs, int64_t repeat, int64_t total_in_vecs,
+    StridedIndex vec_layout, FastDivmod32 div_inner, FastDivmod32 div_dim,
+    bool use_fast) {
+  using VecT = RepeatAlignedVec<T, VecSize>;
+  const int64_t in_vid =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (in_vid >= total_in_vecs) {
+    return;
+  }
+  int64_t o = 0;
+  int64_t di = 0;
+  int64_t j = 0;
+  if (use_fast) {
+    uint32_t j_u = 0;
+    uint32_t di_u = 0;
+    const uint32_t i = div_inner.Divmod(static_cast<uint32_t>(in_vid), j_u);
+    const uint32_t o_u = div_dim.Divmod(i, di_u);
+    o = o_u;
+    di = di_u;
+    j = j_u;
+  } else {
+    const int64_t i = in_vid / inner_vecs;
+    j = in_vid % inner_vecs;
+    o = i / dim_size;
+    di = i % dim_size;
+  }
+  const int64_t src_vid = vec_layout.Offset(in_vid);
+  const VecT val = *reinterpret_cast<const VecT *>(input + src_vid * VecSize);
+  int64_t out_vid = ((o * dim_size + di) * repeat) * inner_vecs + j;
+  for (int64_t r = 0; r < repeat; ++r) {
+    *reinterpret_cast<VecT *>(output + out_vid * VecSize) = val;
+    out_vid += inner_vecs;
+  }
+}
+
 template <typename T>
-__global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
-                                              int64_t outer, int64_t dim_size,
-                                              int64_t inner, int64_t repeat) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int64_t total = outer * dim_size * repeat * inner;
+__global__ void RepeatInterleaveForwardContiguousKernel(
+    const T *__restrict__ input, T *__restrict__ output, int64_t dim_size,
+    int64_t inner, int64_t repeat, int64_t total, FastDivmod32 div_inner,
+    FastDivmod32 div_repeat, FastDivmod32 div_dim, bool use_fast) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) {
     return;
   }
 
-  int64_t i = idx / inner;
-  int64_t j = idx % inner;
-
-  int64_t o = i / (dim_size * repeat);
-  int64_t di = (i / repeat) % dim_size;
+  int64_t o = 0;
+  int64_t di = 0;
+  int64_t j = 0;
+  if (use_fast) {
+    uint32_t j_u = 0;
+    uint32_t r_u = 0;
+    uint32_t di_u = 0;
+    const uint32_t i = div_inner.Divmod(static_cast<uint32_t>(idx), j_u);
+    const uint32_t q = div_repeat.Divmod(i, r_u);
+    (void)r_u;
+    const uint32_t o_u = div_dim.Divmod(q, di_u);
+    o = o_u;
+    di = di_u;
+    j = j_u;
+  } else {
+    const int64_t i = idx / inner;
+    j = idx % inner;
+    o = i / (dim_size * repeat);
+    di = (i / repeat) % dim_size;
+  }
 
   output[idx] = input[(o * dim_size + di) * inner + j];
+}
+
+template <typename T>
+__global__ void RepeatInterleaveForwardKernel(
+    const T *__restrict__ input, T *__restrict__ output, int64_t dim_size,
+    int64_t inner, int64_t repeat, int64_t total, StridedIndex layout,
+    FastDivmod32 div_inner, FastDivmod32 div_repeat, FastDivmod32 div_dim,
+    bool use_fast) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+
+  int64_t o = 0;
+  int64_t di = 0;
+  int64_t j = 0;
+  if (use_fast) {
+    uint32_t j_u = 0;
+    uint32_t r_u = 0;
+    uint32_t di_u = 0;
+    const uint32_t i = div_inner.Divmod(static_cast<uint32_t>(idx), j_u);
+    const uint32_t q = div_repeat.Divmod(i, r_u);
+    (void)r_u;
+    const uint32_t o_u = div_dim.Divmod(q, di_u);
+    o = o_u;
+    di = di_u;
+    j = j_u;
+  } else {
+    const int64_t i = idx / inner;
+    j = idx % inner;
+    o = i / (dim_size * repeat);
+    di = (i / repeat) % dim_size;
+  }
+
+  output[idx] = input[layout.Offset((o * dim_size + di) * inner + j)];
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveForward(
@@ -556,23 +686,27 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   CHECK_GE(dim, 0);
   CHECK_LT(dim, input->Dims().size());
 
-  const auto &input_dims = input->Dims();
-  const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                      std::multiplies<int64_t>());
+  auto source = input;
+  const auto layout = PrepareStridedIndex(source, "RepeatInterleaveForward");
+  const auto &input_dims = source->Dims();
   const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
   std::vector<int64_t> output_dims = input_dims;
+  CHECK_LE(dim_size, std::numeric_limits<int64_t>::max() / repeat);
   output_dims[dim] = dim_size * repeat;
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
-  int64_t total_elements = outer * dim_size * repeat * inner;
-  int threads_per_block = 256;
-  int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
+  const auto total_elements = static_cast<int64_t>(output->NumElements());
+  if (total_elements == 0) {
+    return output;
+  }
+  const int64_t total_in = static_cast<int64_t>(source->NumElements());
+
+  constexpr int kThreadsPerBlock = 256;
   auto device = input->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -583,38 +717,227 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
-        RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
-                                        cuda_stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-            repeat);
+        const auto *in_ptr = static_cast<const T *>(source->DataPtr());
+        auto *out_ptr = static_cast<T *>(output->DataPtr());
+        constexpr int kVec = (sizeof(T) <= 16) ? (16 / sizeof(T)) : 1;
+        StridedIndex vec_layout;
+        if constexpr ((std::is_same_v<T, float> ||
+                       std::is_same_v<T, nv_bfloat16> ||
+                       std::is_same_v<T, half>)&&kVec > 1) {
+          if ((inner % kVec) == 0 &&
+              reinterpret_cast<uintptr_t>(in_ptr) % 16 == 0 &&
+              reinterpret_cast<uintptr_t>(out_ptr) % 16 == 0 &&
+              TryScaleRepeatLayout(layout, kVec, &vec_layout)) {
+            const int64_t inner_vecs = inner / kVec;
+            const int64_t total_in_vecs = total_in / kVec;
+            const bool use_fast =
+                total_in_vecs <= std::numeric_limits<uint32_t>::max() &&
+                inner_vecs <= std::numeric_limits<uint32_t>::max() &&
+                dim_size <= std::numeric_limits<uint32_t>::max();
+            FastDivmod32 div_inner, div_dim;
+            if (use_fast) {
+              div_inner.Init(static_cast<uint32_t>(inner_vecs));
+              div_dim.Init(static_cast<uint32_t>(dim_size));
+            }
+            const int num_blocks = static_cast<int>(
+                (total_in_vecs + kThreadsPerBlock - 1) / kThreadsPerBlock);
+            RepeatInterleaveForwardVecKernel<T, kVec>
+                <<<num_blocks, kThreadsPerBlock, 0, cuda_stream>>>(
+                    in_ptr, out_ptr, dim_size, inner_vecs, repeat,
+                    total_in_vecs, vec_layout, div_inner, div_dim, use_fast);
+            return;
+          }
+        }
+
+        const bool use_fast =
+            total_elements <= std::numeric_limits<uint32_t>::max() &&
+            inner <= std::numeric_limits<uint32_t>::max() &&
+            repeat <= std::numeric_limits<uint32_t>::max() &&
+            dim_size <= std::numeric_limits<uint32_t>::max();
+        FastDivmod32 div_inner, div_repeat, div_dim;
+        if (use_fast) {
+          div_inner.Init(static_cast<uint32_t>(inner));
+          div_repeat.Init(static_cast<uint32_t>(repeat));
+          div_dim.Init(static_cast<uint32_t>(dim_size));
+        }
+        const int num_blocks = static_cast<int>(
+            (total_elements + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        if (layout.rank == 0) {
+          RepeatInterleaveForwardContiguousKernel<<<
+              num_blocks, kThreadsPerBlock, 0, cuda_stream>>>(
+              in_ptr, out_ptr, dim_size, inner, repeat, total_elements,
+              div_inner, div_repeat, div_dim, use_fast);
+        } else {
+          RepeatInterleaveForwardKernel<<<num_blocks, kThreadsPerBlock, 0,
+                                          cuda_stream>>>(
+              in_ptr, out_ptr, dim_size, inner, repeat, total_elements, layout,
+              div_inner, div_repeat, div_dim, use_fast);
+        }
       },
       "CUDA RepeatInterleaveForward");
 
   return output;
 }
 
+template <typename T, int VecSize>
+__global__ void RepeatInterleaveBackwardVecKernel(
+    const T *__restrict__ grad_output, T *__restrict__ grad_input,
+    int64_t dim_size, int64_t inner_vecs, int64_t repeat,
+    int64_t repeat_stride_vecs, int64_t total_vecs, StridedIndex vec_layout,
+    FastDivmod32 div_inner, FastDivmod32 div_dim, bool use_fast) {
+  using VecT = RepeatAlignedVec<T, VecSize>;
+  const int64_t vid =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vid >= total_vecs) {
+    return;
+  }
+  int64_t o = 0;
+  int64_t di = 0;
+  int64_t j = 0;
+  if (use_fast) {
+    uint32_t j_u = 0;
+    uint32_t di_u = 0;
+    const uint32_t i = div_inner.Divmod(static_cast<uint32_t>(vid), j_u);
+    const uint32_t o_u = div_dim.Divmod(i, di_u);
+    o = o_u;
+    di = di_u;
+    j = j_u;
+  } else {
+    const int64_t i = vid / inner_vecs;
+    j = vid % inner_vecs;
+    o = i / dim_size;
+    di = i % dim_size;
+  }
+  int64_t out_vid =
+      vec_layout.Offset(((o * dim_size + di) * repeat) * inner_vecs + j);
+  VecT acc;
+#pragma unroll
+  for (int k = 0; k < VecSize; ++k) {
+    acc.val[k] = T(0);
+  }
+  for (int64_t r = 0; r < repeat; ++r) {
+    const VecT v =
+        *reinterpret_cast<const VecT *>(grad_output + out_vid * VecSize);
+#pragma unroll
+    for (int k = 0; k < VecSize; ++k) {
+      acc.val[k] += v.val[k];
+    }
+    out_vid += repeat_stride_vecs;
+  }
+  *reinterpret_cast<VecT *>(grad_input + vid * VecSize) = acc;
+}
+
 template <typename T>
-__global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
-                                               T *grad_input, int64_t outer,
-                                               int64_t dim_size, int64_t inner,
-                                               int64_t repeat) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int64_t total = outer * dim_size * inner;
+__global__ void RepeatInterleaveBackwardContiguousKernel(
+    const T *__restrict__ grad_output, T *__restrict__ grad_input,
+    int64_t dim_size, int64_t inner, int64_t repeat, int64_t total,
+    FastDivmod32 div_inner, FastDivmod32 div_dim, bool use_fast) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) {
     return;
   }
 
-  int64_t i = idx / inner;
-  int64_t j = idx % inner;
+  int64_t o = 0;
+  int64_t di = 0;
+  int64_t j = 0;
+  if (use_fast) {
+    uint32_t j_u = 0;
+    uint32_t di_u = 0;
+    const uint32_t i = div_inner.Divmod(static_cast<uint32_t>(idx), j_u);
+    const uint32_t o_u = div_dim.Divmod(i, di_u);
+    o = o_u;
+    di = di_u;
+    j = j_u;
+  } else {
+    const int64_t i = idx / inner;
+    j = idx % inner;
+    o = i / dim_size;
+    di = i % dim_size;
+  }
 
-  int64_t o = i / dim_size;
-  int64_t di = i % dim_size;
-
+  int64_t out_off = ((o * dim_size + di) * repeat) * inner + j;
   T sum = T(0);
   for (int64_t r = 0; r < repeat; ++r) {
-    int64_t out_idx = ((o * dim_size * repeat + di * repeat + r) * inner) + j;
-    sum += grad_output[out_idx];
+    sum += grad_output[out_off];
+    out_off += inner;
+  }
+  grad_input[idx] = sum;
+}
+
+template <typename T>
+__global__ void RepeatInterleaveBackwardTransposedLast2DKernel(
+    const T *__restrict__ grad_output, T *__restrict__ grad_input,
+    int64_t total_pairs, int64_t pair_stride, int64_t repeat,
+    int64_t repeat_stride, int64_t M, int64_t N, int64_t go_n_stride) {
+  constexpr int kTile = 16;
+  __shared__ float tile[kTile][kTile + 1];
+
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * kTile;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kTile;
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+
+  for (int64_t pair = blockIdx.z; pair < total_pairs; pair += gridDim.z) {
+    const int64_t m_in = m0 + tx;
+    const int64_t n_in = n0 + ty;
+    if (m_in < M && n_in < N) {
+      int64_t go_off = pair * pair_stride + n_in * go_n_stride + m_in;
+      float sum = 0.0f;
+      for (int64_t r = 0; r < repeat; ++r) {
+        sum += common::cuda::Cast<float>(grad_output[go_off]);
+        go_off += repeat_stride;
+      }
+      tile[tx][ty] = sum;
+    }
+    __syncthreads();
+
+    const int64_t n_out = n0 + tx;
+    const int64_t m_out = m0 + ty;
+    if (m_out < M && n_out < N) {
+      grad_input[(pair * M + m_out) * N + n_out] =
+          common::cuda::Cast<T>(tile[ty][tx]);
+    }
+    __syncthreads();
+  }
+}
+
+template <typename T>
+__global__ void RepeatInterleaveBackwardKernel(
+    const T *__restrict__ grad_output, T *__restrict__ grad_input,
+    int64_t dim_size, int64_t inner, int64_t repeat, int64_t repeat_stride,
+    int64_t total, StridedIndex layout, FastDivmod32 div_inner,
+    FastDivmod32 div_dim, bool use_fast) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+
+  int64_t o = 0;
+  int64_t di = 0;
+  int64_t j = 0;
+  if (use_fast) {
+    uint32_t j_u = 0;
+    uint32_t di_u = 0;
+    const uint32_t i = div_inner.Divmod(static_cast<uint32_t>(idx), j_u);
+    const uint32_t o_u = div_dim.Divmod(i, di_u);
+    o = o_u;
+    di = di_u;
+    j = j_u;
+  } else {
+    const int64_t i = idx / inner;
+    j = idx % inner;
+    o = i / dim_size;
+    di = i % dim_size;
+  }
+
+  // Evaluate layout.Offset once for r == 0 and step by repeat_stride along dim.
+  int64_t out_off = layout.Offset(((o * dim_size + di) * repeat) * inner + j);
+  T sum = T(0);
+  for (int64_t r = 0; r < repeat; ++r) {
+    sum += grad_output[out_off];
+    out_off += repeat_stride;
   }
   grad_input[idx] = sum;
 }
@@ -625,23 +948,24 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   CHECK_GE(dim, 0);
   CHECK_LT(dim, input_dims.size());
 
-  const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                      std::multiplies<int64_t>());
   const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
-
-  int64_t repeat = grad_output->Dims()[dim] / dim_size;
-  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
                                              grad_output->GetDevice());
+  const auto total_elements = static_cast<int64_t>(grad_input->NumElements());
+  if (total_elements == 0) {
+    return grad_input;
+  }
+  const int64_t repeat = grad_output->Dims()[dim] / dim_size;
+  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
+  auto source = grad_output;
+  const auto layout = PrepareStridedIndex(source, "RepeatInterleaveBackward");
+  const int64_t repeat_stride = source->Strides()[dim];
 
-  int64_t total_elements = outer * dim_size * inner;
-  int threads_per_block = 256;
-  int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
+  constexpr int kThreadsPerBlock = 256;
   auto device = grad_output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -652,12 +976,104 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
-        grad_input->Fill(0.0);
-        RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                         cuda_stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
-            repeat);
+        const auto *go_ptr = static_cast<const T *>(source->DataPtr());
+        auto *gi_ptr = static_cast<T *>(grad_input->DataPtr());
+        constexpr int kVec = (sizeof(T) <= 16) ? (16 / sizeof(T)) : 1;
+        StridedIndex vec_layout;
+        if constexpr ((std::is_same_v<T, float> ||
+                       std::is_same_v<T, nv_bfloat16> ||
+                       std::is_same_v<T, half>)&&kVec > 1) {
+          if ((inner % kVec) == 0 && (repeat_stride % kVec) == 0 &&
+              reinterpret_cast<uintptr_t>(go_ptr) % 16 == 0 &&
+              reinterpret_cast<uintptr_t>(gi_ptr) % 16 == 0 &&
+              TryScaleRepeatLayout(layout, kVec, &vec_layout)) {
+            const int64_t inner_vecs = inner / kVec;
+            const int64_t total_vecs = total_elements / kVec;
+            const int64_t repeat_stride_vecs = repeat_stride / kVec;
+            const bool use_fast =
+                total_vecs <= std::numeric_limits<uint32_t>::max() &&
+                inner_vecs <= std::numeric_limits<uint32_t>::max() &&
+                dim_size <= std::numeric_limits<uint32_t>::max();
+            FastDivmod32 div_inner, div_dim;
+            if (use_fast) {
+              div_inner.Init(static_cast<uint32_t>(inner_vecs));
+              div_dim.Init(static_cast<uint32_t>(dim_size));
+            }
+            const int num_blocks = static_cast<int>(
+                (total_vecs + kThreadsPerBlock - 1) / kThreadsPerBlock);
+            RepeatInterleaveBackwardVecKernel<T, kVec>
+                <<<num_blocks, kThreadsPerBlock, 0, cuda_stream>>>(
+                    go_ptr, gi_ptr, dim_size, inner_vecs, repeat,
+                    repeat_stride_vecs, total_vecs, vec_layout, div_inner,
+                    div_dim, use_fast);
+            return;
+          }
+        }
+
+        if constexpr (std::is_same_v<T, float> ||
+                      std::is_same_v<T, nv_bfloat16> ||
+                      std::is_same_v<T, half>) {
+          const int ndim = static_cast<int>(input_dims.size());
+          const auto &go_strides = source->Strides();
+          if (ndim >= 3 && dim == ndim - 3 && go_strides[ndim - 2] == 1 &&
+              go_strides[ndim - 1] > 1) {
+            const int64_t M = input_dims[ndim - 2];
+            const int64_t N = input_dims[ndim - 1];
+            const int64_t pair_stride = repeat * repeat_stride;
+            bool outer_linear = true;
+            int64_t expected_stride = dim_size * pair_stride;
+            int64_t total_pairs = dim_size;
+            for (int k = static_cast<int>(dim) - 1; k >= 0; --k) {
+              const int64_t dk = input_dims[k];
+              total_pairs *= dk;
+              if (dk > 1) {
+                if (go_strides[k] != expected_stride) {
+                  outer_linear = false;
+                  break;
+                }
+                expected_stride *= dk;
+              }
+            }
+            constexpr int kTile = 16;
+            if (outer_linear && M >= 8 && N >= 8 && M <= 65535LL * kTile &&
+                N <= 65535LL * kTile) {
+              const dim3 block(kTile, kTile);
+              const dim3 grid(
+                  static_cast<unsigned int>((N + kTile - 1) / kTile),
+                  static_cast<unsigned int>((M + kTile - 1) / kTile),
+                  static_cast<unsigned int>(
+                      std::min<int64_t>(total_pairs, 65535)));
+              RepeatInterleaveBackwardTransposedLast2DKernel<T>
+                  <<<grid, block, 0, cuda_stream>>>(
+                      go_ptr, gi_ptr, total_pairs, pair_stride, repeat,
+                      repeat_stride, M, N, go_strides[ndim - 1]);
+              return;
+            }
+          }
+        }
+
+        const bool use_fast =
+            total_elements <= std::numeric_limits<uint32_t>::max() &&
+            inner <= std::numeric_limits<uint32_t>::max() &&
+            dim_size <= std::numeric_limits<uint32_t>::max();
+        FastDivmod32 div_inner, div_dim;
+        if (use_fast) {
+          div_inner.Init(static_cast<uint32_t>(inner));
+          div_dim.Init(static_cast<uint32_t>(dim_size));
+        }
+        const int num_blocks = static_cast<int>(
+            (total_elements + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        if (layout.rank == 0) {
+          RepeatInterleaveBackwardContiguousKernel<<<
+              num_blocks, kThreadsPerBlock, 0, cuda_stream>>>(
+              go_ptr, gi_ptr, dim_size, inner, repeat, total_elements,
+              div_inner, div_dim, use_fast);
+        } else {
+          RepeatInterleaveBackwardKernel<<<num_blocks, kThreadsPerBlock, 0,
+                                           cuda_stream>>>(
+              go_ptr, gi_ptr, dim_size, inner, repeat, repeat_stride,
+              total_elements, layout, div_inner, div_dim, use_fast);
+        }
       },
       "CUDA RepeatInterleaveBackward");
 

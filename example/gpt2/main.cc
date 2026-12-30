@@ -692,6 +692,10 @@ void Train(const nn::parallel::Rank &rank) {
         LOG(INFO) << "Rank " << rank.GlobalRank()
                   << ": finish model forward, start loss forward";
         auto loss = (*loss_fn)({logits, y})[0];
+        // The loss node retains logits for its backward. Drop the caller's
+        // reference so the vocabulary buffer can be freed before earlier
+        // layers.
+        logits.reset();
         // FIXME(jym): verify gradient accumulation precision
         loss = loss / grad_accum_steps;
 

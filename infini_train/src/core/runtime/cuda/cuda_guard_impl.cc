@@ -1,11 +1,16 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/core/runtime/cuda_blas.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
 
@@ -52,6 +57,40 @@ inline cudaStream_t GetCudaStream(Stream *stream) {
   return cuda_stream->cuda_stream();
 }
 }  // namespace
+
+std::size_t ReleaseIdleBlasHandles() {
+  std::size_t released = 0;
+  for (int idx = 0; idx < kMaxGpus; ++idx) {
+    std::vector<std::shared_ptr<CudaBlasHandle>> retired;
+    {
+      std::lock_guard<std::mutex> lock(cuda_blas_handle_pool.mutex);
+      auto &pool = cuda_blas_handle_pool.handles[idx];
+      if (pool.empty()) {
+        continue;
+      }
+      auto &local = cuda_blas_handles[idx];
+      // Reservations are acquired under the same mutex in InitSingleHandle.
+      // Each handle has one pool reference and at most one thread reference.
+      if (std::any_of(pool.begin(), pool.end(), [&local](const auto &entry) {
+            return entry.use_count() != (entry == local ? 2 : 1);
+          })) {
+        continue;
+      }
+      local.reset();
+      retired.swap(pool);
+    }
+    // Keep CUDA calls out of global destructors. Do not hold the pool mutex
+    // across a device synchronization or destroy streams used by other work.
+    DeviceGuard guard(
+        Device(Device::DeviceType::kCUDA, static_cast<int8_t>(idx)));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (const auto &handle : retired) {
+      CUBLAS_CHECK(cublasDestroy(handle->cublas_handle()));
+    }
+    released += retired.size();
+  }
+  return released;
+}
 
 void CudaGuardImpl::InitSingleStream(Device device) {
   CheckCudaDevice(device);

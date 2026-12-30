@@ -48,7 +48,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   const auto &input1 = saved_tensors[0];
   const auto &input2 = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  auto grad_output = grad_outputs[0];
 
   CHECK(!ctx_.needs_input_grad().empty())
       << "needs_input_grad not populated in Matmul::Backward";
@@ -62,6 +62,13 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_other = nullptr;
 
+  // Cast a strided upstream gradient once for both CUDA GEMMs.
+  if (need_grad_input1 && need_grad_input2 &&
+      device == Device::DeviceType::kCUDA &&
+      input1->Dtype() == input2->Dtype() &&
+      grad_output->Dtype() != input1->Dtype()) {
+    grad_output = std::make_shared<Tensor>(grad_output->To(input1->Dtype()));
+  }
   if (need_grad_input1) {
     CHECK(input2 != nullptr) << "input2 not saved but need_grad_input1 is true";
     grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
