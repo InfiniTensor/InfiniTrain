@@ -1109,7 +1109,10 @@ __global__ void __launch_bounds__(kBlockSize)
   const float scale = s_scale_bias[0];
   const float bias_eff = s_scale_bias[1];
 
-  for (int64_t ni = warp_id; ni < n; ni += kNumWarps) {
+  const int64_t last_ni =
+      (warp_id < n) ? (warp_id + ((n - 1 - warp_id) / kNumWarps) * kNumWarps)
+                    : -1;
+  for (int64_t ni = last_ni; ni >= 0; ni -= kNumWarps) {
     const int64_t row_off = (ni * c + ch) * hw;
     for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
       ApplyVecPairStream<T, kActKind>(x + row_off + v * kVec,
@@ -1258,7 +1261,10 @@ __global__ void __launch_bounds__(kBlockSize)
   const float a_coeff = s_ab[0];
   const float b_coeff = s_ab[1];
 
-  for (int64_t ni = warp_id; ni < n; ni += kNumWarps) {
+  const int64_t last_ni =
+      (warp_id < n) ? (warp_id + ((n - 1 - warp_id) / kNumWarps) * kNumWarps)
+                    : -1;
+  for (int64_t ni = last_ni; ni >= 0; ni -= kNumWarps) {
     const int64_t row_off = (ni * c + ch) * hw;
     const uint32_t smem_row = static_cast<uint32_t>(ni * vec_hw);
     for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
@@ -1844,7 +1850,9 @@ int ChooseNumNBlocks(int64_t n, int64_t c, int64_t hw) {
   const int64_t cta_goal = (m >= 65536) ? 1024 : 512;
   const int64_t target = (cta_goal + c - 1) / c;
   const int64_t max_by_work = m / 2048;
-  const int64_t limit = std::min<int64_t>({n, 32LL, max_by_work});
+  const int64_t max_by_warps =
+      (hw >= 256) ? std::max<int64_t>(1LL, n / kNumWarps) : n;
+  const int64_t limit = std::min<int64_t>({n, 32LL, max_by_work, max_by_warps});
   if (limit <= 1 || target <= 1) {
     return 1;
   }
@@ -1853,6 +1861,42 @@ int ChooseNumNBlocks(int64_t n, int64_t c, int64_t hw) {
     nb *= 2;
   }
   return nb;
+}
+
+size_t GetDeviceL2Bytes(int device_id) {
+  static size_t cached[16] = {};
+  if (device_id >= 0 && device_id < 16 && cached[device_id] != 0) {
+    return cached[device_id];
+  }
+  int val = 0;
+  if (cudaDeviceGetAttribute(&val, cudaDevAttrL2CacheSize, device_id) !=
+          cudaSuccess ||
+      val <= 0) {
+    val = 4 << 20;
+  }
+  const size_t bytes = static_cast<size_t>(val);
+  if (device_id >= 0 && device_id < 16) {
+    cached[device_id] = bytes;
+  }
+  return bytes;
+}
+
+int64_t GetDeviceSmCount(int device_id) {
+  static int64_t cached[16] = {};
+  if (device_id >= 0 && device_id < 16 && cached[device_id] != 0) {
+    return cached[device_id];
+  }
+  int val = 0;
+  if (cudaDeviceGetAttribute(&val, cudaDevAttrMultiProcessorCount, device_id) !=
+          cudaSuccess ||
+      val <= 0) {
+    val = 64;
+  }
+  const int64_t sm_cnt = static_cast<int64_t>(val);
+  if (device_id >= 0 && device_id < 16) {
+    cached[device_id] = sm_cnt;
+  }
+  return sm_cnt;
 }
 
 size_t GetMaxOptinSmemBytes(int device_id) {
@@ -2024,8 +2068,11 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
       }
       const size_t layer_bytes =
           static_cast<size_t>(total) * kDataTypeToSize.at(dtype);
-      if (vec_hw >= kWarpSize && total_vecs > 2048 && total_vecs <= 4096 &&
-          layer_bytes <= (16U << 20U)) {
+      const size_t l2_bytes = GetDeviceL2Bytes(device.index());
+      const int64_t sm_count = GetDeviceSmCount(device.index());
+      if (vec_hw >= kWarpSize && total_vecs > 2048 && total_vecs <= 16384 &&
+          layer_bytes <= (l2_bytes * 7U) / 8U &&
+          (total_vecs <= 4096 || c >= (sm_count * 3) / 2)) {
         auto launch_single_l2_fwd = [&]<int kActKind>() {
           core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
               dtype,
@@ -2388,8 +2435,11 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
       } else {
         const size_t layer_bytes =
             static_cast<size_t>(total) * kDataTypeToSize.at(dtype);
-        if (vec_hw >= kWarpSize && total_vecs > 1024 && total_vecs <= 4096 &&
-            layer_bytes <= (16U << 20U)) {
+        const size_t l2_bytes = GetDeviceL2Bytes(device.index());
+        const int64_t sm_count = GetDeviceSmCount(device.index());
+        if (vec_hw >= kWarpSize && total_vecs > 1024 && total_vecs <= 16384 &&
+            layer_bytes <= (l2_bytes * 3U) / 4U &&
+            (total_vecs <= 4096 || c >= (sm_count * 3) / 2)) {
           const size_t mask_smem_bytes =
               (act_type != 0) ? static_cast<size_t>(total_vecs) : 0U;
           auto launch_mask_bwd = [&]<int kActKind>() {
