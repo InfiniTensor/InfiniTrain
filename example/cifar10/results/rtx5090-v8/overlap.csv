@@ -1,0 +1,11 @@
+model,amp,program,window,pairs,entered_early,submitted_early,median_lead_us,median_gap_us,max_gap_us,images_h2d,labels_h2d,loss_d2h,prepare_cpu,prepared_two_ahead,report_cpu,prepare_cpu_median_us,report_cpu_median_us,images_h2d_median_us,labels_h2d_median_us,loss_d2h_median_us
+resnet18,bf16,baseline,kernels,44,44,44,1654.3685,19.49,28.611,44,0,0,,,,,,50.982,0.8485,0.784
+resnet18,bf16,native,kernels,44,44,44,1885.5275,4.785,5.696,44,44,44,44,44,44,234.2525,7.0425,49.2515,0.448,2.72
+resnet18,bf16,native,graph,386,386,386,2162.869,3.552,4.705,386,386,386,385,385,386,252.9965,6.6405,52.771,0.736,2.432
+resnet18,fp16,native,graph,386,386,386,2159.0005,3.552,4.64,386,386,386,384,384,386,254.438,6.529,52.993,0.592,2.432
+resnet18,fp32,native,graph,386,386,386,5933.687,4.16,5.344,386,386,386,386,386,386,299.7975,6.9375,49.424,0.448,0.768
+mobilenetv2,bf16,baseline,kernels,44,44,44,1391.9875,20.2425,28.771,44,0,0,,,,,,51.158,0.8005,0.864
+mobilenetv2,bf16,native,kernels,44,44,43,1518.3165,4.6725,36.547,44,44,44,44,43,44,185.1645,7.0235,52.116,0.448,1.36
+mobilenetv2,bf16,native,graph,386,385,385,1891.1455,3.808,839.863,385,385,385,386,385,385,259.6845,7.604,51.7955,0.448,1.024
+mobilenetv2,fp16,native,graph,386,385,385,1887.197,3.84,146.239,385,385,386,382,381,385,263.3565,6.835,52.192,0.416,1.024
+mobilenetv2,fp32,native,graph,386,386,386,4001.9895,3.776,4.64,386,386,386,386,386,386,256.888,7.0575,53.392,0.704,0.608

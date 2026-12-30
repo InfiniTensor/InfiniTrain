@@ -20,6 +20,45 @@ using namespace infini_train;
 
 class OptimizerBucketPaddingTest : public test::InfiniTrainTest {};
 
+TEST_P(OptimizerBucketPaddingTest, AlignedGradViewsRetainStorageAtZeROZero) {
+  auto dtype = DataType::kFLOAT32;
+  for (bool align : {false, true}) {
+    auto first =
+        std::make_shared<Tensor>(std::vector<int64_t>{3}, dtype, GetDevice());
+    auto second =
+        std::make_shared<Tensor>(std::vector<int64_t>{10}, dtype, GetDevice());
+    first->Fill(4.f);
+    second->Fill(5.f);
+    std::shared_ptr<Tensor> flat;
+    const size_t offset = align ? 64 : 10;
+    {
+      nn::parallel::DistributedDataParallelConfig config;
+      config.align_grad_views = align;
+      nn::parallel::ParamAndGradBuffer buffer({first, second}, dtype, dtype,
+                                              nullptr, 1.f, config);
+      EXPECT_EQ(buffer.param_buffer(), nullptr);
+      ASSERT_EQ(buffer.buckets().size(), 1);
+      flat = buffer.grad_buffer();
+      ASSERT_NE(flat, nullptr);
+      ASSERT_EQ(flat->NumElements(), offset + 3);
+      flat->Fill(0.f);
+    }
+    ASSERT_NE(first->grad(), nullptr);
+    ASSERT_NE(second->grad(), nullptr);
+    first->grad()->Fill(1.f);
+    second->grad()->Fill(2.f);
+    std::vector<float> expected(offset + 3, 0.f);
+    std::fill_n(expected.begin(), 10, 2.f);
+    std::fill_n(expected.begin() + offset, 3, 1.f);
+    test::ExpectTensorFloatEqual(flat, expected);
+    test::ExpectTensorFloatEqual(first, 4.f);
+    test::ExpectTensorFloatEqual(second, 5.f);
+    flat.reset();
+    test::ExpectTensorFloatEqual(first->grad(), 1.f);
+    test::ExpectTensorFloatEqual(second->grad(), 2.f);
+  }
+}
+
 TEST_P(OptimizerBucketPaddingTest,
        ParameterRangesRetainAlignmentForBothZeROStages) {
   for (int stage : {1, 2}) {

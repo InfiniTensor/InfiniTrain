@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "infini_train/include/common/hook.h"
+
 namespace infini_train::utils {
 
 GlobalModuleHookRegistry &GlobalModuleHookRegistry::Instance() {
@@ -80,9 +82,16 @@ void GlobalModuleHookRegistry::CallModuleFullBackwardHooks(
   }
 }
 
+bool GlobalModuleHookRegistry::HasModuleHooks() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return HasActiveHooks(module_forward_pre_hooks_) ||
+         HasActiveHooks(module_forward_hooks_) ||
+         HasActiveHooks(module_full_backward_hooks_);
+}
+
 bool GlobalModuleHookRegistry::HasModuleBackwardHooks() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return !module_full_backward_hooks_.empty();
+  return HasActiveHooks(module_full_backward_hooks_);
 }
 
 }  // namespace infini_train::utils

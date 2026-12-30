@@ -13,6 +13,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/common/hook.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
@@ -405,6 +406,25 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
   return output_tensors;
 }
 
+void Module::Train(bool training) {
+  Apply([training](Module *module) { module->training_ = training; });
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
+
+bool Module::HasForwardHooks() const {
+  return HasActiveHooks(forward_pre_hooks_) ||
+         HasActiveHooks(forward_post_hooks_);
+}
+
+bool Module::HasHooks() const {
+  return HasForwardHooks() || HasActiveHooks(backward_pre_hooks_) ||
+         HasActiveHooks(backward_post_hooks_) ||
+         utils::GlobalModuleHookRegistry::Instance().HasModuleHooks();
+}
+
 void Module::To(Device device) {
   if (device == device_) {
     return;
@@ -434,7 +454,11 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    if (IsFloatingPointDType(dtype) && !IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, buffer);
+    } else {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);

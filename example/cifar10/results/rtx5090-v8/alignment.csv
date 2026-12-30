@@ -1,0 +1,11 @@
+device,check,limit,comparisons,out_of_bounds,worst_value,worst_case,worst_tensor
+cpu,max_abs,1e-05,7104,0,2.5331974029541016e-07,mobilenetv2/b1/32,features.4.body.3.weight
+cpu,max_abs,0.0001,124,0,1.9073486328125e-06,resnet18/b8/64,probe.eval
+cpu,relative_l2,0.0001,3640,0,1.1059946504873264e-06,mobilenetv2/b256/64,grad.features.3.body.0.weight
+cpu,relative_l2,0.01,96,0,0.005036608751109102,mobilenetv2/b16/32,trajectory.3
+cuda,max_abs,1e-05,7104,0,4.76837158203125e-07,resnet18/b256/32,probe.loss
+cuda,max_abs,0.0001,86,0,1.4901161193847656e-08,avgpool/b128/32/k1s1p0g1/0,y
+cuda,max_abs,0.001,64,0,1.6689300537109375e-06,resnet18/b16/32,probe.eval
+cuda,relative_l2,0.0001,170,0,1.690785061575793e-05,conv/b128/32/k3s1p1g1/1,grad.weight
+cuda,relative_l2,0.001,3520,0,2.3982513955959865e-05,resnet18/b32/64,grad.features.4.body.3.weight
+cuda,relative_l2,0.01,96,0,0.003483838745015766,mobilenetv2/b8/64,trajectory.3

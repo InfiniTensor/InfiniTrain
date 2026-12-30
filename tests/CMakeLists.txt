@@ -44,6 +44,16 @@ add_subdirectory(transformer)
 # Checkpoint tests
 add_subdirectory(checkpoint)
 
+if(USE_CUDA)
+  infini_train_add_test_suite(test_cifar_runtime
+    SOURCES cifar_runtime/test_cifar_runtime.cc
+            ${PROJECT_SOURCE_DIR}/example/cifar10/local_group.cc
+    LABELS cuda
+    EXCLUDE_PRIVATEUSE1
+    TEST_TIMEOUT 60
+  )
+endif()
+
 # Suite declaration above is device-independent. Instantiate the built-in
 # devices after every test subdirectory has registered its sources.
 _infini_train_instantiate_test_suites(

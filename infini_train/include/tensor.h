@@ -87,6 +87,15 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;
 
+  // Logical dimensions always stay N,C,H,W. This marks existing storage,
+  // it does not move data. CopyFrom converts to the destination layout and
+  // To(CPU) exports logical order. To(dtype) keeps the storage layout.
+  void set_nhwc(bool enabled);
+  bool is_nhwc() const;
+
+  // False for shared buffers, including those from Detach(). This does
+  // not count references to the Tensor object itself.
+  bool HasUniqueStorage() const;
   std::shared_ptr<Tensor> Detach() const;
 
   void Fill(Scalar value);
@@ -308,6 +317,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       nullptr;
 
   bool grad_overwrite_once_ = false;
+  bool is_nhwc_ = false;
 };
 
 std::shared_ptr<Tensor> operator==(const std::shared_ptr<Tensor> &t,

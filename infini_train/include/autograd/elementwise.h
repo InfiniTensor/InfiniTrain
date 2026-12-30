@@ -313,6 +313,7 @@ class Add : public Function {
   static constexpr char kType[] = "AddFunction";
 
   explicit Add() : Function(kType) {}
+  bool SupportsNhwc(const Tensor &) const override;
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

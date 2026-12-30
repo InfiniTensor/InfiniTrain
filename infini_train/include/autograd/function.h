@@ -1,17 +1,18 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "infini_train/include/autocast.h"
 
 namespace infini_train {
+enum class DataType : int8_t;
 class Tensor;
 class HookHandle;
 template <typename HookType>
@@ -125,10 +126,34 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  // Operates on local copies only. Operators may fuse casts with layout
+  // conversions without changing autograd edges or caller-owned tensors.
+  virtual void AutocastInputs(std::vector<std::shared_ptr<Tensor>> &inputs);
+
+  // Kernels consume logical contiguous order unless they explicitly support
+  // channels-last storage for this compute dtype. Backward restores each edge.
+  virtual bool SupportsNhwc(const Tensor &) const;
+
+  // A backward kernel can combine its input gradient with a private
+  // pending contribution on another branch. Return an empty vector
+  // without writing the pending tensor when the kernel cannot do so.
+  using AccumulatingBackward =
+      std::function<std::vector<std::shared_ptr<Tensor>>(
+          const std::shared_ptr<Tensor> &)>;
+  std::vector<std::shared_ptr<Tensor>> TryAccumulateInputGradient(
+      size_t index, const AccumulatingBackward &compute);
   FunctionCtx ctx_;
 
  private:
-  std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  // Record the original input format before autocast, without keeping
+  // the input's potentially large storage alive through backward.
+  struct InputEdge {
+    std::shared_ptr<Function> function;
+    int slot;
+    DataType dtype;
+    bool nhwc;
+  };
+  std::vector<InputEdge> next_functions_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;

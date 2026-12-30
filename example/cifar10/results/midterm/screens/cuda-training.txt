@@ -1,0 +1,17 @@
+InfiniTrain   /   T2-2-2   /   CIFAR-10          2026-12-22 15:20 UTC
+Sources  sha256   8c2b3771f7ceba815339b742c9b5c679
+cifar10  sha256   b03f3557daf8a9da8a8953d508c6a8b0
+index, name, driver_version, memory.total [MiB]
+0, NVIDIA GeForce RTX 5090, 580.76.05, 32607 MiB
+1, NVIDIA GeForce RTX 5090, 580.76.05, 32607 MiB
+------------------------------------------------------------------------
+Real images  |  global batch 128  |  seed 42  |  crop + flip  |  20 epochs
+Model          AMP   ranks   steps    img/s     Top-1   reload   MiB
+resnet18       fp32     2    7820   35062.9    91.81%   True     596
+resnet18       bf16     2    7820   53891.2    92.54%   True     488
+resnet18       fp16     2    7820   53948.3    91.89%   True     488
+mobilenetv2    fp32     2    7820   45353.8    91.26%   True     701
+mobilenetv2    bf16     2    7820   65492.5    91.81%   True     396
+mobilenetv2    fp16     2    7820   66437.2    91.36%   True     396
+Each epoch: 50,000 unique indices, no overlap between ranks
+Exact replays 6  | min events per run 7860

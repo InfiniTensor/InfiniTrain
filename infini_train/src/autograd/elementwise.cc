@@ -9,6 +9,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/vision_layout.h"
+
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -469,15 +471,21 @@ std::vector<std::shared_ptr<Tensor>> And::Backward(
   return {};
 }
 
+bool Add::SupportsNhwc(const Tensor &) const { return true; }
+
 std::vector<std::shared_ptr<Tensor>> Add::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
+  CHECK(a->GetDevice() == b->GetDevice());
+  const auto device = a->GetDevice();
+  const bool nhwc =
+      !device.IsCPU() && a->is_nhwc() && b->is_nhwc() && a->Dims() == b->Dims();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddForward"}, a, b)};
+      {device.type(), "AddForward"}, detail::MatchImageLayout(a, nhwc),
+      detail::MatchImageLayout(b, nhwc))};
 }
 
 void Add::SetupContext(

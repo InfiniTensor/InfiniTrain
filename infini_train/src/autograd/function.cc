@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <ostream>
+#include <utility>
 
 #include "glog/logging.h"
 
@@ -8,12 +9,16 @@
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
+#include "infini_train/include/common/nvtx.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+
+#include "infini_train/src/vision_layout.h"
 
 namespace infini_train::autograd {
 
@@ -153,6 +158,12 @@ void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
 
 const std::string &Function::type() const { return type_; }
 
+bool Function::SupportsNhwc(const Tensor &) const { return false; }
+
+void Function::AutocastInputs(std::vector<std::shared_ptr<Tensor>> &inputs) {
+  for (auto &t : inputs) tls_autocast_context.Autocast(type_, t);
+}
+
 std::vector<std::shared_ptr<Tensor>> Function::Apply(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 1);
@@ -202,8 +213,10 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
   auto compute_inputs = input_tensors;
+  if (tls_autocast_context.enabled) AutocastInputs(compute_inputs);
   for (auto &t : compute_inputs) {
-    tls_autocast_context.Autocast(type_, t);
+    if (t && t->is_nhwc() && !SupportsNhwc(*t))
+      t = detail::MatchImageLayout(t, false);
   }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
@@ -214,6 +227,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
     // no_grad in autograd.Function.Forward()
+    INFINI_TRACE_RANGE(type_.c_str());
     output_tensors = Forward(compute_inputs);
     SetupContext(compute_inputs, output_tensors);
   }
@@ -265,20 +279,17 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
       for (int idx = 0; idx < input_tensors.size(); ++idx) {
         const auto &input_tensor = input_tensors[idx];
         if (!input_tensor) {
-          next_functions_.emplace_back(nullptr, 0);
+          next_functions_.push_back({nullptr, 0, DataType::kFLOAT32, false});
           continue;
         }
-        if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
-          next_functions_.emplace_back(input_tensor->grad_accumulator(),
-                                       input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
-        } else {
-          next_functions_.emplace_back(input_tensor->grad_fn(),
-                                       input_tensor->output_idx());
-          if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
-          }
-        }
+        const auto next =
+            input_tensor->requires_grad() && input_tensor->is_leaf()
+                ? input_tensor->grad_accumulator()
+                : input_tensor->grad_fn();
+        next_functions_.push_back({next, input_tensor->output_idx(),
+                                   input_tensor->Dtype(),
+                                   input_tensor->is_nhwc()});
+        if (next) next->IncreaseDependenciesNumber();
       }
     }
   }
@@ -302,6 +313,30 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+std::vector<std::shared_ptr<Tensor>> Function::TryAccumulateInputGradient(
+    size_t index, const AccumulatingBackward &compute) {
+  // A post-hook must observe only the current operator's contribution.
+  if (!backward_post_hooks_.empty() || index >= next_functions_.size())
+    return {};
+  const auto &next = next_functions_[index].function;
+  const auto slot = next_functions_[index].slot;
+  if (!next || next->grad_outputs_.empty()) return {};
+  auto &pending = next->grad_outputs_.at(slot);
+  if (!pending || pending.use_count() != 1 || !pending->HasUniqueStorage() ||
+      pending->requires_grad())
+    return {};
+  auto result = compute(pending);
+  if (!result.empty()) {
+    CHECK_EQ(result.size(), next_functions_.size());
+    CHECK(result[index]);
+    // Propagation of this edge will put the sum back into this slot.
+    // The earlier edge stays counted in dependencies_reached_.
+    pending.reset();
+    --next->grad_outputs_reached_;
+  }
+  return result;
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
@@ -316,9 +351,19 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    auto &pending = grad_outputs_.at(grad_output_idx);
+    // A view or a shared gradient can also be the seed of a sibling edge.
+    if (pending.use_count() != 1 || !pending->HasUniqueStorage() ||
+        pending->requires_grad()) {
+      auto copy = std::make_shared<Tensor>(pending->Dims(), pending->Dtype(),
+                                           pending->GetDevice());
+      copy->set_nhwc(pending->is_nhwc());
+      copy->CopyFrom(pending);
+      pending = std::move(copy);
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    kernel.Call<void>(grad_output, 1.0f, pending);
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&
@@ -335,6 +380,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     {
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
+      INFINI_TRACE_RANGE(type_.c_str());
       grad_inputs = Backward(grad_outputs_);
     }
 
@@ -353,9 +399,17 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     CHECK_EQ(grad_inputs.size(), next_functions_.size());
     auto propagate_grad_input = [&](size_t idx) {
       auto grad_input = std::move(grad_inputs[idx]);
-      auto &[next_function, output_idx] = next_functions_[idx];
-      if (grad_input && next_function) {
-        next_function->BackwardPartial(std::move(grad_input), output_idx);
+      const auto &edge = next_functions_[idx];
+      if (grad_input && edge.function) {
+        // Normalize even the first contribution. Later branches can arrive
+        // in a different precision or layout, in either traversal order.
+        if (grad_input->Dtype() != edge.dtype &&
+            IsFloatingPointDType(edge.dtype)) {
+          grad_input = std::make_shared<Tensor>(grad_input->To(edge.dtype));
+        }
+        if (grad_input->is_nhwc() != edge.nhwc)
+          grad_input = detail::MatchImageLayout(grad_input, edge.nhwc);
+        edge.function->BackwardPartial(std::move(grad_input), edge.slot);
       }
       grad_inputs[idx].reset();
     };
@@ -368,14 +422,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     // retention pattern, so flush AccumulateGrad edges before recursing
     // into non-leaf activation edges.
     for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
+      const auto &next_function = next_functions_[idx].function;
       if (next_function &&
           std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
         propagate_grad_input(idx);
       }
     }
     for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
+      const auto &next_function = next_functions_[idx].function;
       if (next_function &&
           !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
         propagate_grad_input(idx);

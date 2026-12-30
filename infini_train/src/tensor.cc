@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -31,7 +32,43 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/init.h"
 
+#include "infini_train/src/vision_layout.h"
+
 namespace infini_train {
+std::shared_ptr<Tensor> detail::MatchImageLayout(
+    const std::shared_ptr<Tensor> &input, bool nhwc) {
+  if (input->is_nhwc() == nhwc) return input;
+  const auto &dims = input->Dims();
+  CHECK_EQ(dims.size(), 4);
+  const int64_t n = dims[0], c = dims[1], spatial = dims[2] * dims[3];
+  const auto device = input->GetDevice();
+  if (c <= 1 || spatial <= 1 || n == 0) {
+    auto alias = input->Detach();
+    alias->set_nhwc(nhwc);
+    return alias;
+  }
+  core::DeviceGuard guard(device);
+  auto result = std::make_shared<Tensor>(dims, input->Dtype(), device);
+  result->set_nhwc(nhwc);
+  if (device.IsCPU()) {
+    const auto width = kDataTypeToSize.at(input->Dtype());
+    const auto *src = static_cast<const uint8_t *>(input->DataPtr());
+    auto *dst = static_cast<uint8_t *>(result->DataPtr());
+    for (int64_t b = 0; b < n; ++b)
+      for (int64_t channel = 0; channel < c; ++channel)
+        for (int64_t p = 0; p < spatial; ++p) {
+          const auto flat = ((b * c + channel) * spatial + p) * width;
+          const auto packed = ((b * spatial + p) * c + channel) * width;
+          std::memcpy(dst + (nhwc ? packed : flat),
+                      src + (nhwc ? flat : packed), width);
+        }
+  } else {
+    Dispatcher::Instance().Call<void>({device.type(), "ReorderImage"}, input,
+                                      result);
+  }
+  return result;
+}
+
 PrintOptions &PrintOptions::Get() {
   static PrintOptions instance;
   return instance;
@@ -80,6 +117,9 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
   CHECK_LE(offset_ + kDataTypeToSize.at(dtype_) * num_elements_,
            buffer_->Size());
   sequence_parallel_ = tensor.sequence_parallel_;
+  if (dims.size() == 4) {
+    is_nhwc_ = tensor.is_nhwc_;
+  }
 }
 
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
@@ -111,6 +151,7 @@ void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data) {
   if (preserve_data) {
     // Create a view of original tensor buffer
     auto new_tensor = Tensor(tensor, offset, Dims());
+    new_tensor.set_nhwc(is_nhwc_);
     // Copy in original data
     new_tensor.CopyFrom(*this);
   }
@@ -145,6 +186,17 @@ void Tensor::set_sequence_parallel(bool enabled) {
 
 bool Tensor::sequence_parallel() const { return sequence_parallel_; }
 
+void Tensor::set_nhwc(bool enabled) {
+  CHECK(!enabled || dims_.size() == 4);
+  is_nhwc_ = enabled;
+}
+
+bool Tensor::is_nhwc() const { return is_nhwc_; }
+
+bool Tensor::HasUniqueStorage() const {
+  return buffer_ && buffer_.use_count() == 1;
+}
+
 std::shared_ptr<Tensor> Tensor::Detach() const {
   return std::make_shared<Tensor>(*this, 0, dims_);
 }
@@ -174,57 +226,18 @@ Tensor::EigenVector() {
 }
 
 Tensor Tensor::To(Device device) {
-  const auto buffer_device = buffer_->GetDevice();
-  if (device == buffer_device) {
-    auto new_tensor = Tensor(*this, 0, dims_);
-    new_tensor.requires_grad_ = requires_grad_;
-    new_tensor.sequence_parallel_ = sequence_parallel_;
-    new_tensor.is_expert_parallel_ = is_expert_parallel_;
-    if (grad_) {
-      new_tensor.grad_ =
-          std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_);
-    }
-    return new_tensor;
-  }
-
-  Tensor new_tensor;
-  if (device.type() == Device::DeviceType::kCPU) {
-    // D2H
-    new_tensor = Tensor(dims_, dtype_, Device());
-    core::DeviceGuard guard(buffer_device);
-    auto impl = core::GetDeviceGuardImpl(buffer_device.type());
-    impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
-                      core::MemcpyKind::kD2H, impl->GetStream(buffer_device));
-
-  } else if (buffer_device.type() == Device::DeviceType::kCPU) {
-    new_tensor = Tensor(dims_, dtype_, device);
-    // H2D
-    core::DeviceGuard guard(device);
-    auto *impl = core::GetDeviceGuardImpl(device.type());
-    impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
-                      core::MemcpyKind::kH2D, impl->GetStream(device));
-  } else {
-    new_tensor = Tensor(dims_, dtype_, device);
-    // P2P
-    //  1. D2H
-    Tensor cpu_tensor = To(Device());
-    //  2. H2D
-    // FIXME: Use the destination device for the guard, runtime implementation,
-    // and stream when cross-backend copies are supported.
-    core::DeviceGuard guard(buffer_device);
-    auto *impl = core::GetDeviceGuardImpl(buffer_device.type());
-    impl->MemcpyAsync(new_tensor.DataPtr(), cpu_tensor.DataPtr(), SizeInBytes(),
-                      core::MemcpyKind::kH2D, impl->GetStream(buffer_device));
-  }
-
-  if (grad_) {
-    new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(device));
-  }
-
+  // Host consumers (printing, export, reference checks) use logical NCHW.
+  // A same-device transfer can still need a layout conversion on the CPU.
+  const bool keep_layout = is_nhwc_ && !device.IsCPU();
+  const bool alias = device == GetDevice() && keep_layout == is_nhwc_;
+  auto new_tensor =
+      alias ? Tensor(*this, 0, dims_) : Tensor(dims_, dtype_, device);
+  new_tensor.set_nhwc(keep_layout);
+  if (!alias) new_tensor.CopyFrom(*this);
+  if (grad_) new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(device));
   new_tensor.requires_grad_ = requires_grad_;
   new_tensor.sequence_parallel_ = sequence_parallel_;
   new_tensor.is_expert_parallel_ = is_expert_parallel_;
-
   return new_tensor;
 }
 
@@ -234,6 +247,7 @@ Tensor Tensor::To(DataType dtype) {
     new_tensor.requires_grad_ = requires_grad_;
     new_tensor.sequence_parallel_ = sequence_parallel_;
     new_tensor.is_expert_parallel_ = is_expert_parallel_;
+    new_tensor.is_nhwc_ = is_nhwc_;
     if (grad_) {
       new_tensor.grad_ =
           std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_);
@@ -255,6 +269,7 @@ Tensor Tensor::To(DataType dtype) {
   new_tensor.requires_grad_ = requires_grad_;
   new_tensor.sequence_parallel_ = sequence_parallel_;
   new_tensor.is_expert_parallel_ = is_expert_parallel_;
+  new_tensor.is_nhwc_ = is_nhwc_;
   return new_tensor;
 }
 
@@ -265,6 +280,11 @@ void Tensor::CopyFrom(const Tensor &src) {
   CHECK_EQ(NumElements(), src.NumElements())
       << "Tensor::CopyFrom element count mismatch";
   CHECK(Dims() == src.Dims()) << "Tensor::CopyFrom shape mismatch";
+  if (is_nhwc_ != src.is_nhwc()) {
+    auto converted = detail::MatchImageLayout(src.Detach(), is_nhwc_);
+    if (DataPtr() != converted->DataPtr()) CopyFrom(*converted);
+    return;
+  }
 
   const size_t nbytes = SizeInBytes();
   const Device dst_dev = GetDevice();
@@ -281,6 +301,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     auto *impl = core::GetDeviceGuardImpl(src_dev.type());
     impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2H,
                       impl->GetStream(src_dev));
+    impl->SynchronizeStream(impl->GetStream(src_dev));
   } else if (src_dev.type() == Device::DeviceType::kCPU) {
     // H2D
     core::DeviceGuard guard(dst_dev);
@@ -292,6 +313,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     // P2P
     //  1. D2H
     Tensor cpu_tensor(dims_, dtype_, Device());
+    cpu_tensor.set_nhwc(is_nhwc_);
     cpu_tensor.CopyFrom(src);
     //  2. H2D
     core::DeviceGuard guard(dst_dev);
@@ -493,11 +515,10 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
       {shared_from_this()})[0];
 }
 
-// FIXME: Requires stride tracking in the Tensor class before this can be
-// implemented correctly. Currently always returns true as a placeholder. The
-// contiguous guard in elementwise.cu ensures non-contiguous tensors fall back
-// to the broadcast path.
-bool Tensor::IsContiguous() const { return true; }
+bool Tensor::IsContiguous() const {
+  return !is_nhwc_ || (dims_.size() == 4 &&
+                       (dims_[1] == 1 || (dims_[2] == 1 && dims_[3] == 1)));
+}
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims_.size();
@@ -670,15 +691,15 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
           std::make_shared<Tensor>(std::vector<int64_t>{}, dtype_, GetDevice());
       gradient->Fill(1.0);
     } else {
-      CHECK_EQ(static_cast<int>(GetDevice().type()),
-               static_cast<int>(gradient->GetDevice().type()));
+      CHECK(GetDevice() == gradient->GetDevice());
       CHECK_EQ(static_cast<int>(dtype_), static_cast<int>(gradient->Dtype()));
       CHECK_EQ(dims_.size(), gradient->Dims().size());
       for (int idx = 0; idx < dims_.size(); ++idx) {
         CHECK_EQ(dims_[idx], gradient->Dims()[idx]);
       }
     }
-    grad_fn_->BackwardPartial(gradient, output_idx_);
+    grad_fn_->BackwardPartial(detail::MatchImageLayout(gradient, is_nhwc_),
+                              output_idx_);
   }
 }
 

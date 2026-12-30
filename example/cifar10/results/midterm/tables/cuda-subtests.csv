@@ -1,0 +1,27 @@
+entry,passed,skipped,reason
+test_module_cuda,25,0,
+test_tensor_cuda,21,0,
+test_optimizer_cuda,28,0,
+test_autograd_cuda,143,0,
+test_lora_cuda,19,0,
+test_hook_cuda,5,0,
+test_dtype_cuda,17,0,
+test_transformer_cuda,19,2,CPU-only test
+test_checkpoint_cuda,36,0,
+test_cifar_runtime_cuda,3,0,
+test_stream_guard_cuda,10,0,
+ContextParallelCUDA.contiguous.all_gather,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.contiguous.p2p,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.contiguous.a2a,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.contiguous.a2a+p2p,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.zigzag.all_gather,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.zigzag.p2p,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.zigzag.a2a,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.zigzag.a2a+p2p,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.zigzag.p2p_cp2,4,0,
+ContextParallelCUDA.zigzag.hierarchy24,0,4,Requires CP > 1 and 8 CUDA GPUs
+ContextParallelCUDA.zigzag.hierarchy42,0,4,Requires CP > 1 and 8 CUDA GPUs
+ContextParallelCUDA.zigzag.tp2_p2p,0,4,Requires CP > 1 and 8 CUDA GPUs
+ContextParallelCUDA.zigzag.tp2_hierarchy22,0,4,Requires CP > 1 and 8 CUDA GPUs
+ContextParallelCUDA.zigzag.hierarchy14,0,4,Requires CP > 1 and 4 CUDA GPUs
+ContextParallelCUDA.zigzag.hierarchy41,0,4,Requires CP > 1 and 4 CUDA GPUs

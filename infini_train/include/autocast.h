@@ -51,7 +51,8 @@ enum class CastPolicy : uint8_t {
 // Cast-policy maps and their associated operations. The op names should match
 // the ones defined in the op registry.
 inline constexpr std::array kLowerPrecisionOps = {
-    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication"};
+    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication",
+    "Conv2d"};
 inline constexpr std::array kFP32Ops = {
     "Sin",        "Cos",          "Tan",
     "Asin",       "Acos",         "Atan",
@@ -71,6 +72,7 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"Linear", CastPolicy::kLowerPrecision},
         {"LinearWithGradAccumulationAndAsyncCommunication",
          CastPolicy::kLowerPrecision},
+        {"Conv2d", CastPolicy::kLowerPrecision},
         {"Sin", CastPolicy::kFP32},
         {"Cos", CastPolicy::kFP32},
         {"Tan", CastPolicy::kFP32},
@@ -83,7 +85,6 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"Asinh", CastPolicy::kFP32},
         {"Acosh", CastPolicy::kFP32},
         {"Atanh", CastPolicy::kFP32},
-        {"Tanh", CastPolicy::kFP32},
         {"Exp", CastPolicy::kFP32},
         {"Log", CastPolicy::kFP32},
         {"Sqrt", CastPolicy::kFP32},
@@ -161,7 +162,7 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
-              arg = std::make_shared<Tensor>(arg->To(target_dtype));
+              arg = std::make_shared<Tensor>(arg->Detach()->To(target_dtype));
             }
           }
         }
@@ -170,7 +171,7 @@ struct AutocastContext {
         if (is_floating_point(current_dtype)) {
           DataType target_dtype = get_target_dtype();
           if (current_dtype != target_dtype) {
-            arg = arg.To(target_dtype);
+            arg = arg.Detach()->To(target_dtype);
           }
         }
       }

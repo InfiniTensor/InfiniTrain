@@ -1,0 +1,601 @@
+{
+  "sha256": "2ff47c2867e732b85b08ad9bdde830120fe8d33cb98ff88d98b935d4be3b4cfd",
+  "rows": [
+    {
+      "model": "resnet18",
+      "amp": "fp32",
+      "state_tensors": 189,
+      "exact_state": true,
+      "exact_indices": true,
+      "exact_events": true,
+      "events": [
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 1,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.316597462
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 2,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.286382198
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 3,
+          "samples": 80,
+          "lr": 0.009999999776,
+          "loss": 2.348090649
+        },
+        {
+          "event": "epoch",
+          "epoch": 1,
+          "model": "resnet18",
+          "amp": "fp32",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.312585263
+        },
+        {
+          "event": "eval",
+          "epoch": 1,
+          "samples": 641,
+          "loss": 2.299165578,
+          "accuracy": 0.07800312012
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 4,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.286915064
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 5,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.252022266
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 6,
+          "samples": 80,
+          "lr": 0.004999999423,
+          "loss": 2.263902187
+        },
+        {
+          "event": "epoch",
+          "epoch": 2,
+          "model": "resnet18",
+          "amp": "fp32",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.268143313
+        },
+        {
+          "event": "eval",
+          "epoch": 2,
+          "samples": 641,
+          "loss": 2.293817951,
+          "accuracy": 0.143525741
+        }
+      ]
+    },
+    {
+      "model": "resnet18",
+      "amp": "bf16",
+      "state_tensors": 190,
+      "exact_state": true,
+      "exact_indices": true,
+      "exact_events": true,
+      "events": [
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 1,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.316605568
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 2,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.287105799
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 3,
+          "samples": 80,
+          "lr": 0.009999999776,
+          "loss": 2.349160671
+        },
+        {
+          "event": "epoch",
+          "epoch": 1,
+          "model": "resnet18",
+          "amp": "bf16",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.313118776
+        },
+        {
+          "event": "eval",
+          "epoch": 1,
+          "samples": 641,
+          "loss": 2.29915786,
+          "accuracy": 0.07800312012
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 4,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.286628485
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 5,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.250506401
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 6,
+          "samples": 80,
+          "lr": 0.004999999423,
+          "loss": 2.265651226
+        },
+        {
+          "event": "epoch",
+          "epoch": 2,
+          "model": "resnet18",
+          "amp": "bf16",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.267873106
+        },
+        {
+          "event": "eval",
+          "epoch": 2,
+          "samples": 641,
+          "loss": 2.294159931,
+          "accuracy": 0.143525741
+        }
+      ],
+      "exact_fresh_replay": true,
+      "tuning_bytes": 6592,
+      "one_step_process_seconds": {
+        "saved": [
+          1.0279257390648127
+        ],
+        "retune": [
+          1.4124204088002443
+        ]
+      },
+      "median_seconds": {
+        "saved": 1.0279257390648127,
+        "retune": 1.4124204088002443
+      }
+    },
+    {
+      "model": "resnet18",
+      "amp": "fp16",
+      "state_tensors": 190,
+      "exact_state": true,
+      "exact_indices": true,
+      "exact_events": true,
+      "events": [
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 1,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.316592216
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 2,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.286356926
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 3,
+          "samples": 80,
+          "lr": 0.009999999776,
+          "loss": 2.348483562
+        },
+        {
+          "event": "epoch",
+          "epoch": 1,
+          "model": "resnet18",
+          "amp": "fp16",
+          "loss_scale": 128,
+          "samples": 336,
+          "train_loss": 2.312667188
+        },
+        {
+          "event": "eval",
+          "epoch": 1,
+          "samples": 641,
+          "loss": 2.299210529,
+          "accuracy": 0.07800312012
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 4,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.287289143
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 5,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.252544641
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 6,
+          "samples": 80,
+          "lr": 0.004999999423,
+          "loss": 2.263056993
+        },
+        {
+          "event": "epoch",
+          "epoch": 2,
+          "model": "resnet18",
+          "amp": "fp16",
+          "loss_scale": 128,
+          "samples": 336,
+          "train_loss": 2.268283583
+        },
+        {
+          "event": "eval",
+          "epoch": 2,
+          "samples": 641,
+          "loss": 2.29391686,
+          "accuracy": 0.1372854914
+        }
+      ],
+      "exact_fresh_replay": true,
+      "tuning_bytes": 6592,
+      "one_step_process_seconds": {
+        "saved": [
+          1.297503799200058
+        ],
+        "retune": [
+          1.4541782476007938
+        ]
+      },
+      "median_seconds": {
+        "saved": 1.297503799200058,
+        "retune": 1.4541782476007938
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "amp": "fp32",
+      "state_tensors": 477,
+      "exact_state": true,
+      "exact_indices": true,
+      "exact_events": true,
+      "events": [
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 1,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.312171459
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 2,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.293644428
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 3,
+          "samples": 80,
+          "lr": 0.009999999776,
+          "loss": 2.323368549
+        },
+        {
+          "event": "epoch",
+          "epoch": 1,
+          "model": "mobilenetv2",
+          "amp": "fp32",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.307779516
+        },
+        {
+          "event": "eval",
+          "epoch": 1,
+          "samples": 641,
+          "loss": 2.306086754,
+          "accuracy": 0.07800312012
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 4,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.263375521
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 5,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.255513191
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 6,
+          "samples": 80,
+          "lr": 0.004999999423,
+          "loss": 2.286432266
+        },
+        {
+          "event": "epoch",
+          "epoch": 2,
+          "model": "mobilenetv2",
+          "amp": "fp32",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.265870049
+        },
+        {
+          "event": "eval",
+          "epoch": 2,
+          "samples": 641,
+          "loss": 2.309738864,
+          "accuracy": 0.07800312012
+        }
+      ]
+    },
+    {
+      "model": "mobilenetv2",
+      "amp": "bf16",
+      "state_tensors": 478,
+      "exact_state": true,
+      "exact_indices": true,
+      "exact_events": true,
+      "events": [
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 1,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.313584566
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 2,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.290061951
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 3,
+          "samples": 80,
+          "lr": 0.009999999776,
+          "loss": 2.300657988
+        },
+        {
+          "event": "epoch",
+          "epoch": 1,
+          "model": "mobilenetv2",
+          "amp": "bf16",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.301545813
+        },
+        {
+          "event": "eval",
+          "epoch": 1,
+          "samples": 641,
+          "loss": 2.306040519,
+          "accuracy": 0.07800312012
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 4,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.285235643
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 5,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.250504971
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 6,
+          "samples": 80,
+          "lr": 0.004999999423,
+          "loss": 2.28302002
+        },
+        {
+          "event": "epoch",
+          "epoch": 2,
+          "model": "mobilenetv2",
+          "amp": "bf16",
+          "loss_scale": 1,
+          "samples": 336,
+          "train_loss": 2.271477381
+        },
+        {
+          "event": "eval",
+          "epoch": 2,
+          "samples": 641,
+          "loss": 2.309371947,
+          "accuracy": 0.07800312012
+        }
+      ],
+      "exact_fresh_replay": true,
+      "tuning_bytes": 13632,
+      "one_step_process_seconds": {
+        "saved": [
+          0.755896557122469
+        ],
+        "retune": [
+          0.8470926005393267
+        ]
+      },
+      "median_seconds": {
+        "saved": 0.755896557122469,
+        "retune": 0.8470926005393267
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "amp": "fp16",
+      "state_tensors": 478,
+      "exact_state": true,
+      "exact_indices": true,
+      "exact_events": true,
+      "events": [
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 1,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.312975645
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 2,
+          "samples": 128,
+          "lr": 0.009999999776,
+          "loss": 2.295850039
+        },
+        {
+          "event": "step",
+          "epoch": 1,
+          "step": 3,
+          "samples": 80,
+          "lr": 0.009999999776,
+          "loss": 2.307459831
+        },
+        {
+          "event": "epoch",
+          "epoch": 1,
+          "model": "mobilenetv2",
+          "amp": "fp16",
+          "loss_scale": 128,
+          "samples": 336,
+          "train_loss": 2.305138315
+        },
+        {
+          "event": "eval",
+          "epoch": 1,
+          "samples": 641,
+          "loss": 2.306069781,
+          "accuracy": 0.07800312012
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 4,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.280972481
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 5,
+          "samples": 128,
+          "lr": 0.004999999423,
+          "loss": 2.250960588
+        },
+        {
+          "event": "step",
+          "epoch": 2,
+          "step": 6,
+          "samples": 80,
+          "lr": 0.004999999423,
+          "loss": 2.275368929
+        },
+        {
+          "event": "epoch",
+          "epoch": 2,
+          "model": "mobilenetv2",
+          "amp": "fp16",
+          "loss_scale": 128,
+          "samples": 336,
+          "train_loss": 2.2682052
+        },
+        {
+          "event": "eval",
+          "epoch": 2,
+          "samples": 641,
+          "loss": 2.309377883,
+          "accuracy": 0.07800312012
+        }
+      ],
+      "exact_fresh_replay": true,
+      "tuning_bytes": 13632,
+      "one_step_process_seconds": {
+        "saved": [
+          0.8497573863714933
+        ],
+        "retune": [
+          0.8801265023648739
+        ]
+      },
+      "median_seconds": {
+        "saved": 0.8497573863714933,
+        "retune": 0.8801265023648739
+      }
+    }
+  ]
+}
