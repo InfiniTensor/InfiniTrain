@@ -15,6 +15,7 @@
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -25,6 +26,83 @@
 
 namespace infini_train {
 namespace {
+
+class AttentionSoftmax final : public autograd::Function {
+ public:
+  using Tensors = std::vector<std::shared_ptr<Tensor>>;
+  static constexpr char kType[] = "ScaledMaskedSoftmaxFunction";
+
+  explicit AttentionSoftmax(float scale) : Function(kType), scale_(scale) {}
+
+  Tensors Forward(const Tensors &inputs) override {
+    const auto device = inputs[0]->GetDevice().type();
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "ScaledMaskedSoftmaxForward"}, inputs[0], inputs[1], scale_)};
+  }
+
+  void SetupContext(const Tensors &inputs, const Tensors &outputs) override {
+    ctx_.SaveForBackward({outputs[0], inputs[1]});
+  }
+
+  Tensors Backward(const Tensors &grads) override {
+    const auto saved = ctx_.GetSavedTensors();
+    auto dy = grads.at(0);
+    const auto device = dy->GetDevice().type();
+    if (!dy->IsContiguous()) {
+      dy = dy->Detach()->Contiguous();
+    }
+    auto &dispatch = Dispatcher::Instance();
+    if (dy->Dtype() == DataType::kFLOAT32) {
+      return {dispatch.Call<std::shared_ptr<Tensor>>(
+                  {device, "ScaledMaskedSoftmaxBackward"}, dy, saved[0],
+                  saved[1], scale_),
+              nullptr};
+    }
+    // A BF16 upstream gradient needs the original rounding at every node.
+    auto dmask = dispatch.Call<std::shared_ptr<Tensor>>(
+        {device, "SoftmaxBackward"}, dy, saved[0], int64_t{-1});
+    auto mask =
+        saved[1]->IsContiguous() ? saved[1] : saved[1]->Detach()->Contiguous();
+    auto dx = dispatch.Call<std::shared_ptr<Tensor>>({device, "MaskBackward"},
+                                                     dmask, mask);
+    return {dispatch.Call<std::shared_ptr<Tensor>>(
+                {device, "MulScalarBackward"}, dx, scale_),
+            nullptr};
+  }
+
+ private:
+  float scale_;
+};
+
+// Matmul saves just the needed operands. The first is a folded probability
+// view [B,G,R*T,S], the second is the compact value tensor [B,G,S,D].
+// The forward kernel writes projection order. Backward restores head order
+// and computes dP and dV using the existing BF16/FP32 matmul implementation.
+class GroupedValueProduct final : public autograd::Matmul {
+ public:
+  using Tensors = std::vector<std::shared_ptr<Tensor>>;
+  explicit GroupedValueProduct(int64_t replicas) : replicas_(replicas) {}
+
+  Tensors Forward(const Tensors &inputs) override {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {inputs[0]->GetDevice().type(), "GroupedValueForward"}, inputs[0],
+        inputs[1], replicas_)};
+  }
+
+  Tensors Backward(const Tensors &grads) override {
+    auto dy = grads.at(0)->Transpose(1, 2);
+    // Cast the strided view directly, before folding the head and time axes.
+    if (dy->Dtype() != DataType::kBFLOAT16) {
+      dy = std::make_shared<Tensor>(dy->To(DataType::kBFLOAT16));
+    }
+    const auto &s = dy->Dims();
+    auto folded = dy->Reshape({s[0], s[1] / replicas_, s[2] * replicas_, s[3]});
+    return autograd::Matmul::Backward({folded});
+  }
+
+ private:
+  int64_t replicas_;
+};
 
 // A transposed query cannot generally merge head and time axes. Move the
 // existing matmul autocast before this view so that no FP32 pack is needed.
@@ -256,6 +334,91 @@ std::shared_ptr<Tensor> QueryKeyScores(const std::shared_ptr<Tensor> &q,
     return scores->View({x[0], x[1], x[2], y[2]});
   }
   return q->Matmul(RepeatKVHeads(k, n_rep)->Transpose(-2, -1));
+}
+
+std::shared_ptr<Tensor> AttentionValues(const std::shared_ptr<Tensor> &prob,
+                                        const std::shared_ptr<Tensor> &v,
+                                        int64_t n_rep) {
+  const auto &p = prob->Dims();
+  const auto &s = v->Dims();
+  CHECK_EQ(p.size(), 4);
+  CHECK_EQ(s.size(), 4);
+  CHECK_GT(n_rep, 0);
+  CHECK_EQ(p[0], s[0]);
+  CHECK_EQ(p[1] % n_rep, 0);
+  CHECK_EQ(p[1] / n_rep, s[1]);
+  CHECK_EQ(p[3], s[2]);
+  const auto device = prob->GetDevice();
+  const auto cast = GetCurrentAutocastContext();
+  auto &feedback = utils::StrideFeedback::Instance();
+  constexpr auto kMax = std::numeric_limits<int>::max();
+  if (n_rep > 1 && device.IsCUDA() && v->GetDevice() == device &&
+      cast.enabled && cast.device_type == device.type() &&
+      cast.autocast_dtype == DataType::kBFLOAT16 &&
+      prob->Dtype() == DataType::kBFLOAT16 &&
+      v->Dtype() == DataType::kBFLOAT16 && prob->IsContiguous() &&
+      prob->StorageOffset() % 8 == 0 &&
+      (!v->IsContiguous() || v->StorageOffset() % 8 == 0) && p[0] > 0 &&
+      p[1] > 0 && p[2] > 0 && p[3] > 0 && s[3] > 0 && p[0] <= kMax / p[1] &&
+      p[2] <= kMax / n_rep && p[3] <= kMax && s[3] <= kMax / p[1] &&
+      p[2] % 8 == 0 && p[3] % 8 == 0 && s[3] % 8 == 0 &&
+      feedback.AcceptsStridedForward("MatmulFunction", device.type()) &&
+      feedback.AcceptsStridedBackward("MatmulFunction", device.type()) &&
+      feedback.AcceptsStridedForward("RepeatInterleaveFunction",
+                                     device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("GroupedAttentionValues",
+                                      device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("TransposeFunction", device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("NoOpFunction", device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("MakeContiguousFunction",
+                                      device.type()) &&
+      Dispatcher::Instance().HasKernel(
+          {device.type(), "GroupedValueForward"})) {
+    auto folded = prob->View({p[0], s[1], n_rep * p[2], p[3]});
+    // Compact once per KV head. Saving a slice directly would retain the
+    // full QKV allocation throughout backward.
+    auto values = v->IsContiguous() ? v : v->Contiguous();
+    auto product = std::make_shared<GroupedValueProduct>(n_rep);
+    auto output = product->Apply({folded, values})[0];
+    feedback.Record("GroupedAttentionValues", "forward", device.type(),
+                    utils::StrideSupportStatus::kDirectStrided,
+                    "shared_value_heads", values->Dims(), values->Strides(),
+                    values->StorageOffset());
+    return output;
+  }
+  return prob->Matmul(RepeatKVHeads(v, n_rep))->Transpose(1, 2)->Contiguous();
+}
+
+std::shared_ptr<Tensor> ScaledMaskedSoftmax(
+    const std::shared_ptr<Tensor> &scores, const std::shared_ptr<Tensor> &mask,
+    float scale) {
+  const auto &s = scores->Dims();
+  const auto &m = mask->Dims();
+  const auto device = scores->GetDevice();
+  auto &feedback = utils::StrideFeedback::Instance();
+  if (device.IsCUDA() && mask->GetDevice() == device &&
+      !mask->requires_grad() && scores->Dtype() == DataType::kBFLOAT16 &&
+      mask->Dtype() == DataType::kFLOAT32 && scores->IsContiguous() &&
+      s.size() == 4 && s[3] == 64 && m.size() == 4 && m[0] == 1 && m[1] == 1 &&
+      m[2] == s[2] && m[3] == s[3] && scores->NumElements() > 0 &&
+      scores->NumElements() / 64 <= std::numeric_limits<int>::max() &&
+      feedback.AcceptsStridedForward(AttentionSoftmax::kType, device.type()) &&
+      feedback.AcceptsStridedForward("MulScalarFunction", device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("MaskFunction", device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("SoftmaxFunction", device.type()) &&
+      Dispatcher::Instance().HasKernel(
+          {device.type(), "ScaledMaskedSoftmaxForward"}) &&
+      Dispatcher::Instance().HasKernel(
+          {device.type(), "ScaledMaskedSoftmaxBackward"})) {
+    feedback.Record(AttentionSoftmax::kType, "forward", device.type(),
+                    utils::StrideSupportStatus::kDirectStrided,
+                    "scaled_mask_direct", mask->Dims(), mask->Strides(),
+                    mask->StorageOffset());
+    return std::make_shared<AttentionSoftmax>(scale)->Apply({scores, mask})[0];
+  }
+  auto masked =
+      (scores * scale)->MaskedFill(mask, std::numeric_limits<float>::lowest());
+  return nn::function::Softmax(masked, -1);
 }
 
 std::shared_ptr<Tensor> ScaledDotProductAttention(

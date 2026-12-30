@@ -285,6 +285,42 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
       {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Split::QKV(
+    const std::shared_ptr<Tensor> &input, int64_t query_heads,
+    int64_t kv_heads) {
+  CHECK_EQ(input->Dims().size(), 4);
+  CHECK_GT(kv_heads, 0);
+  CHECK_GT(query_heads, 0);
+  CHECK_EQ(query_heads % kv_heads, 0);
+  const int64_t tail = input->Dims()[2] - query_heads;
+  CHECK_EQ(tail / 2, kv_heads);
+  CHECK_EQ(tail % 2, 0);
+
+  // Keep Split's multi-output scheduling: only reachable branches need to
+  // supply gradients. Other backends retain the original nested splits.
+  const auto device = input->GetDevice();
+  auto &feedback = utils::StrideFeedback::Instance();
+  auto split = std::make_shared<Split>(query_heads, 2);
+  if (query_heads != kv_heads && device.IsCUDA() &&
+      feedback.AcceptsStridedForward(kType, device.type()) &&
+      feedback.AcceptsStridedBackward(kType, device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("SplitQKVFunction", device.type()) &&
+      Dispatcher::Instance().HasKernel({device.type(), "ContiguousForward"})) {
+    split->kv_heads_ = kv_heads;
+    feedback.Record(kType, "forward", device.type(),
+                    utils::StrideSupportStatus::kDirectStrided,
+                    "packed_qkv_views", input->Dims(), input->Strides(),
+                    input->StorageOffset());
+  }
+  const auto parts = split->Apply({input});
+  if (parts.size() == 3) {
+    return parts;
+  }
+  CHECK_EQ(parts.size(), 2);
+  const auto kv = parts[1]->Chunk(2, 2);
+  return {parts[0], kv[0], kv[1]};
+}
+
 std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -310,7 +346,8 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
   std::vector<std::shared_ptr<Tensor>> result;
   for (int64_t start = 0; start < extent;) {
     auto dims = input->Dims();
-    dims[dim_] = std::min(split_size_, extent - start);
+    const int64_t part = start == 0 || !kv_heads_ ? split_size_ : kv_heads_;
+    dims[dim_] = std::min(part, extent - start);
     const size_t offset =
         input->NumElements() == 0
             ? 0
@@ -346,8 +383,12 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
   for (size_t index = 0; index < gradients.size(); ++index) {
     if (!gradients[index]) {
       auto shape = input_dims_;
-      const int64_t start = static_cast<int64_t>(index) * split_size_;
-      shape[dim_] = std::min(split_size_, input_dims_[dim_] - start);
+      if (kv_heads_) {
+        shape[dim_] = index == 0 ? split_size_ : kv_heads_;
+      } else {
+        const int64_t start = static_cast<int64_t>(index) * split_size_;
+        shape[dim_] = std::min(split_size_, input_dims_[dim_] - start);
+      }
       gradients[index] = std::make_shared<Tensor>(shape, dtype, device);
       gradients[index]->Fill(0.0f);
     } else if (gradients[index]->Dtype() != dtype) {

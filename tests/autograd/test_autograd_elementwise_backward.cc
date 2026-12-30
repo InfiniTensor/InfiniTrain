@@ -1,9 +1,13 @@
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -14,6 +18,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 #include "tests/common/test_utils.h"
 
@@ -188,6 +193,85 @@ TEST_P(AutogradElementwiseBackwardTest, AddBackward) {
   ASSERT_EQ(grad_inputs.size(), 2);
   EXPECT_NE(grad_inputs[0].get(), grad_inputs[1].get());
   EXPECT_NE(grad_inputs[0]->DataPtr(), grad_inputs[1]->DataPtr());
+}
+
+TEST_P(AutogradElementwiseBackwardTest, MixedResidualAddMatchesPromotion) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA FP32 and BF16 residual addition";
+  }
+  auto &feedback = utils::StrideFeedback::Instance();
+  struct Restore {
+    utils::StrideFeedback &fb;
+    utils::StrideFallbackMode mode;
+    std::unordered_set<std::string> ops;
+    bool enabled;
+    ~Restore() {
+      fb.SetFallbackMode(mode);
+      fb.SetFallbackOps(std::move(ops));
+      fb.SetEnabled(enabled);
+    }
+  } restore{feedback, feedback.fallback_mode(), feedback.fallback_ops(),
+            feedback.enabled()};
+  feedback.SetFallbackMode(utils::StrideFallbackMode::kNone);
+  feedback.SetEnabled(true);
+
+  constexpr int64_t count = 1027;
+  std::vector<float> data(count + 8);
+  for (int64_t i = 0; i < count + 8; ++i) {
+    data[i] = static_cast<float>(i % 509 - 257) / 31.0f;
+  }
+  auto base = std::make_shared<Tensor>(
+      data.data(), std::vector<int64_t>{count + 8}, DataType::kFLOAT32, device);
+  auto packed = std::make_shared<Tensor>(base->To(DataType::kBFLOAT16));
+  auto dy = base->Narrow(0, 0, count);
+  using Ptr = std::shared_ptr<Tensor>;
+  auto run = [&](const Ptr &left, const Ptr &right,
+                 std::unordered_set<std::string> disabled) {
+    feedback.SetFallbackOps(std::move(disabled));
+    feedback.ResetStats();
+    auto add = std::make_shared<autograd::Add>();
+    auto sum = add->Apply({left->Detach()->RequiresGrad(),
+                           right->Detach()->RequiresGrad()})
+                   .at(0);
+    auto grads = add->Backward({dy});
+    return std::vector<Ptr>{sum, grads.at(0), grads.at(1)};
+  };
+  auto used_mixed = [&] {
+    const auto events = feedback.SnapshotRecords();
+    return std::any_of(events.begin(), events.end(), [](const auto &e) {
+      return e.op_type == "AddFunction" && e.reason == "mixed_residual_add";
+    });
+  };
+  // Aligned vector loads with a three-element tail, then misaligned slices.
+  for (int64_t offset : {4, 1}) {
+    auto x = base->Narrow(0, offset, count);
+    auto y = packed->Narrow(0, 2 * offset, count);
+    for (bool reverse : {false, true}) {
+      const auto &a = reverse ? y : x;
+      const auto &b = reverse ? x : y;
+      const auto expected =
+          run(a, b, {reverse ? "AddFunction" : "MixedResidualAdd"});
+      EXPECT_FALSE(used_mixed());
+      const auto actual = run(a, b, {});
+      EXPECT_TRUE(used_mixed());
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(actual[i] && expected[i]);
+        ASSERT_EQ(actual[i]->Dtype(), DataType::kFLOAT32);
+        ASSERT_EQ(expected[i]->Dtype(), DataType::kFLOAT32);
+        ASSERT_EQ(actual[i]->Dims(), dy->Dims());
+        ASSERT_EQ(expected[i]->Dims(), dy->Dims());
+        const auto got = actual[i]->To(Device());
+        const auto want = expected[i]->To(Device());
+        core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+        ASSERT_EQ(
+            std::memcmp(got.DataPtr(), want.DataPtr(), count * sizeof(float)),
+            0)
+            << "offset=" << offset << ", reverse=" << reverse
+            << ", index=" << i;
+      }
+    }
+  }
 }
 
 TEST_P(AutogradElementwiseBackwardTest, BroadcastBiasGradientInRowOrder) {

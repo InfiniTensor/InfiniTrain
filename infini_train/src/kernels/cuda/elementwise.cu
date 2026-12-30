@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -12,6 +13,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/strided_index.cuh"
@@ -304,6 +306,92 @@ __global__ void BinaryForwardKernelNoBroadcast(T *__restrict__ output, Func fn,
     output[idx] =
         fn(common::cuda::Cast<T>(a[idx]), common::cuda::Cast<T>(b[idx]));
   }
+}
+
+// Residual connections often add an FP32 stream and a BF16 projection.
+// Widen in registers rather than materializing an FP32 projection first.
+template <int N, typename TA, typename TB>
+__global__ void MixedResidualAddKernel(float *__restrict__ output,
+                                       const TA *__restrict__ a,
+                                       const TB *__restrict__ b, size_t count) {
+  using VecA = aligned_vector<TA, N>;
+  using VecB = aligned_vector<TB, N>;
+  using VecOut = aligned_vector<float, N>;
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = tid; i < count / N; i += stride) {
+    const auto x = reinterpret_cast<const VecA *>(a)[i];
+    const auto y = reinterpret_cast<const VecB *>(b)[i];
+    VecOut out;
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+      out.val[j] = Add(Cast<float>(x.val[j]), Cast<float>(y.val[j]));
+    }
+    reinterpret_cast<VecOut *>(output)[i] = out;
+  }
+  if (tid < count % N) {
+    const size_t i = count - count % N + tid;
+    output[i] = Add(Cast<float>(a[i]), Cast<float>(b[i]));
+  }
+}
+
+std::shared_ptr<Tensor> TryMixedResidualAdd(const std::shared_ptr<Tensor> &a,
+                                            const std::shared_ptr<Tensor> &b) {
+  const bool a_fp32 = a->Dtype() == DataType::kFLOAT32;
+  if (!(a_fp32 && b->Dtype() == DataType::kBFLOAT16) &&
+      !(a->Dtype() == DataType::kBFLOAT16 &&
+        b->Dtype() == DataType::kFLOAT32)) {
+    return nullptr;
+  }
+  const auto device = a->GetDevice();
+  if (!device.IsCUDA() || b->GetDevice() != device || a->Dims() != b->Dims() ||
+      !a->IsContiguous() || !b->IsContiguous()) {
+    return nullptr;
+  }
+  const size_t count = a->NumElements();
+  if (count == 0) {
+    return std::make_shared<Tensor>(a->Dims(), DataType::kFLOAT32, device);
+  }
+  auto &feedback = utils::StrideFeedback::Instance();
+  if (feedback.fallback_mode() != utils::StrideFallbackMode::kNone ||
+      feedback.ShouldUseLegacyViewOp("MixedResidualAdd", device.type()) ||
+      feedback.ShouldUseLegacyViewOp("AddFunction", device.type())) {
+    return nullptr;
+  }
+  auto output = std::make_shared<Tensor>(a->Dims(), DataType::kFLOAT32, device);
+  auto *out = static_cast<float *>(output->DataPtr());
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  auto launch = [&](const auto *x, const auto *y) {
+    // DataPtr includes the storage offset, so a contiguous slice can still
+    // require scalar loads. Keep the tail outside the vector transactions.
+    const bool vec = count >= 4 && reinterpret_cast<uintptr_t>(out) % 16 == 0 &&
+                     reinterpret_cast<uintptr_t>(x) % (4 * sizeof(*x)) == 0 &&
+                     reinterpret_cast<uintptr_t>(y) % (4 * sizeof(*y)) == 0;
+    constexpr size_t block = 256;
+    const size_t work = vec ? count / 4 : count;
+    const size_t grid = std::min<size_t>(1 + (work - 1) / block, 65535);
+    if (vec) {
+      MixedResidualAddKernel<4><<<grid, block, 0, stream>>>(out, x, y, count);
+    } else {
+      MixedResidualAddKernel<1><<<grid, block, 0, stream>>>(out, x, y, count);
+    }
+  };
+  if (a_fp32) {
+    launch(static_cast<const float *>(a->DataPtr()),
+           static_cast<const nv_bfloat16 *>(b->DataPtr()));
+  } else {
+    launch(static_cast<const nv_bfloat16 *>(a->DataPtr()),
+           static_cast<const float *>(b->DataPtr()));
+  }
+  CUDA_CHECK(cudaGetLastError());
+  feedback.Record("AddFunction", "forward", device.type(),
+                  utils::StrideSupportStatus::kDirectStrided,
+                  "mixed_residual_add", a->Dims(), a->Strides(),
+                  a->StorageOffset());
+  return output;
 }
 
 template <typename Func>
@@ -2348,6 +2436,9 @@ std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a,
 
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
+  if (auto sum = TryMixedResidualAdd(a, b)) {
+    return sum;
+  }
   DISPATCH(a->Dtype(),
            return BinaryForward(
                a, b, [] __device__(auto x, auto y) { return Add(x, y); });

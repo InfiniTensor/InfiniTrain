@@ -133,7 +133,8 @@ struct SplitSource {
 template <typename T>
 __global__ void JoinSplitRowsKernel(SplitSource<T> first, SplitSource<T> second,
                                     SplitSource<T> third, T *output,
-                                    int64_t rows, int64_t width, int64_t part) {
+                                    int64_t rows, int64_t width, int64_t part,
+                                    int64_t middle) {
   const int64_t col =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (col >= width) {
@@ -143,10 +144,10 @@ __global__ void JoinSplitRowsKernel(SplitSource<T> first, SplitSource<T> second,
     T value;
     if (col < part) {
       value = first.Read(row * part + col);
-    } else if (col < 2 * part) {
-      value = second.Read(row * min(part, width - part) + col - part);
+    } else if (col < part + middle) {
+      value = second.Read(row * middle + col - part);
     } else {
-      value = third.Read(row * (width - 2 * part) + col - 2 * part);
+      value = third.Read(row * (width - part - middle) + col - part - middle);
     }
     output[row * width + col] = value;
   }
@@ -180,8 +181,13 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  if ((num_splits == 2 || num_splits == 3) &&
-      num_splits == 1 + (H_in - 1) / split_size) {
+  if (num_splits == 2 || num_splits == 3) {
+    // A packed GQA gradient has widths Q, K, K. The middle source may
+    // therefore be narrower than the first even when a third is present.
+    const int64_t middle = grad_outputs[1]->Dims().at(dim);
+    CHECK_EQ(grad->Dims().at(dim), split_size);
+    CHECK_EQ(H_in - split_size - middle,
+             num_splits == 3 ? grad_outputs[2]->Dims().at(dim) : 0);
     constexpr int kThreads = 256;
     const auto width = H_in * W;
     const dim3 grid((width + kThreads - 1) / kThreads,
@@ -197,7 +203,8 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
     const auto third = num_splits == 3 ? make_source(2) : SplitSource<T>{};
     JoinSplitRowsKernel<<<grid, kThreads, 0, stream>>>(
         first, second, third, static_cast<T *>(grad_input->DataPtr()), N, width,
-        split_size * W);
+        split_size * W, middle * W);
+    CUDA_CHECK(cudaGetLastError());
     return grad_input;
   }
   // The general pointer-table kernel expects dense inputs.

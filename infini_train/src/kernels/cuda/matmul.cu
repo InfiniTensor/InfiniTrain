@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include "glog/logging.h"
@@ -125,6 +126,22 @@ __global__ void BuildMatmulPointers(const float *a, const float *b, float *c,
   c_ptrs[i] = c + i * c_stride;
 }
 
+// Each group of adjacent probability heads shares a single value pointer.
+// The output matrices have disjoint columns within each [T, H*D] slab.
+__global__ void BuildValuePointers(const nv_bfloat16 *prob,
+                                   const nv_bfloat16 *values, nv_bfloat16 *out,
+                                   const void **a, const void **b, void **c,
+                                   int count, int heads, int replicas,
+                                   int64_t time, int64_t keys, int64_t width) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) {
+    return;
+  }
+  a[i] = values + (i / replicas) * keys * width;
+  b[i] = prob + i * time * keys;
+  c[i] = out + ((i / heads) * time * heads + i % heads) * width;
+}
+
 void RunMatmul(const GemmInput &a, const GemmInput &b, GemmTranspose trans_a,
                GemmTranspose trans_b, int64_t m, int64_t n, int64_t k,
                int64_t batches, const std::shared_ptr<Tensor> &output) {
@@ -195,6 +212,62 @@ void RunMatmul(const GemmInput &a, const GemmInput &b, GemmTranspose trans_a,
   CUDA_CHECK(cudaFreeAsync(table, stream));
 }
 }  // namespace
+
+std::shared_ptr<Tensor> GroupedValueForward(std::shared_ptr<Tensor> prob,
+                                            std::shared_ptr<Tensor> values,
+                                            int64_t replicas) {
+  const auto &p = prob->Dims();
+  const auto &v = values->Dims();
+  CHECK_EQ(p.size(), 4);
+  CHECK_EQ(v.size(), 4);
+  CHECK(prob->Dtype() == DataType::kBFLOAT16 &&
+        values->Dtype() == DataType::kBFLOAT16);
+  CHECK(prob->IsContiguous() && values->IsContiguous());
+  CHECK(prob->GetDevice() == values->GetDevice());
+  CHECK(p[0] == v[0] && p[1] == v[1] && p[3] == v[2]);
+  CHECK(replicas > 1 && p[2] % replicas == 0);
+  constexpr int64_t kMax = std::numeric_limits<int>::max();
+  CHECK(p[0] > 0 && p[1] > 0 && p[2] > 0 && p[3] > 0 && v[3] > 0);
+  CHECK(p[1] <= kMax / replicas && p[2] <= kMax && p[3] <= kMax);
+  const auto heads = p[1] * replicas;
+  CHECK(p[0] <= kMax / heads && v[3] <= kMax / heads);
+  const int time = static_cast<int>(p[2] / replicas);
+  const int keys = static_cast<int>(p[3]);
+  const int width = static_cast<int>(v[3]);
+  const int count = static_cast<int>(p[0] * heads);
+  const auto device = prob->GetDevice();
+  auto out = std::make_shared<Tensor>(
+      std::vector<int64_t>{p[0], time, heads, width}, prob->Dtype(), device);
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  auto handle =
+      dynamic_cast<core::cuda::CudaBlasHandle *>(impl->GetBlasHandle(device))
+          ->cublas_handle();
+  cudaStream_t stream;
+  CUBLAS_CHECK(cublasGetStream(handle, &stream));
+  const size_t bytes = sizeof(void *) * static_cast<size_t>(count);
+  char *table = nullptr;
+  CUDA_CHECK(cudaMallocAsync(&table, 3 * bytes, stream));
+  auto **a = reinterpret_cast<const void **>(table);
+  auto **b = reinterpret_cast<const void **>(table + bytes);
+  auto **c = reinterpret_cast<void **>(table + 2 * bytes);
+  constexpr int threads = 128;
+  BuildValuePointers<<<1 + (count - 1) / threads, threads, 0, stream>>>(
+      static_cast<const nv_bfloat16 *>(prob->DataPtr()),
+      static_cast<const nv_bfloat16 *>(values->DataPtr()),
+      static_cast<nv_bfloat16 *>(out->DataPtr()), a, b, c, count,
+      static_cast<int>(heads), static_cast<int>(replicas), time, keys, width);
+  CUDA_CHECK(cudaGetLastError());
+  // Column-major V^T [D,S] * P^T [S,T]. Consecutive time positions of a
+  // head are H*D elements apart, so the projection needs no transpose copy.
+  const float alpha = 1.0f, beta = 0.0f;
+  CUBLAS_CHECK(cublasGemmBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, width,
+                                   time, keys, &alpha, a, CUDA_R_16BF, width, b,
+                                   CUDA_R_16BF, keys, &beta, c, CUDA_R_16BF,
+                                   static_cast<int>(heads * width), count,
+                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+  CUDA_CHECK(cudaFreeAsync(table, stream));
+  return out;
+}
 
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &other) {
@@ -383,6 +456,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
+REGISTER_CUDA_MATMUL_KERNEL(GroupedValueForward)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
 

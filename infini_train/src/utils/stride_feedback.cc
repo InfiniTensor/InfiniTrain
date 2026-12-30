@@ -140,6 +140,7 @@ void StrideFeedback::RegisterDefaultCapabilities() {
   RegisterOpSupport(autograd::Stack::kType, kCuda, false, true);
   RegisterOpSupport("InterleavedRotaryFunction", kCuda, true, true);
   RegisterOpSupport("FoldQueryHeadsFunction", kCuda, true, true);
+  RegisterOpSupport("ScaledMaskedSoftmaxFunction", kCuda, true, false);
 
   // CUDA strided elementwise unary operators (forward & backward).
   for (const char *op : {

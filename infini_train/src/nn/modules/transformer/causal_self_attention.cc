@@ -13,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
@@ -218,17 +219,10 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
       heads->Dtype() == DataType::kBFLOAT16 &&
       utils::StrideFeedback::Instance().fallback_mode() ==
           utils::StrideFallbackMode::kNone) {
-    const auto parts = heads->Split(static_cast<int>(H_local), 2);
+    const auto parts = autograd::Split::QKV(heads, H_local, KV_local);
     q = parts[0];
-    if (H_local == KV_local) {
-      k = parts[1];
-      v = parts[2];
-    } else {
-      // GQA has an integral query/KV head ratio of at least two.
-      const auto kv = parts[1]->Chunk(2, 2);
-      k = kv[0];
-      v = kv[1];
-    }
+    k = parts[1];
+    v = parts[2];
   } else {
     q = heads->Narrow(2, 0, H_local);
     k = heads->Narrow(2, H_local, KV_local);
@@ -258,36 +252,33 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   k = k->Transpose(1, 2);
   v = v->Transpose(1, 2);
 
-  if (!use_context_parallel) {
-    // The score product can share one key matrix across a query group.
-    v = RepeatKVHeads(v, n_rep_);
-  }
-
   // TODO(zbl): support flash attention later
   // if (flash_) { ... }
 
   std::shared_ptr<Tensor> y;
   if (use_context_parallel) {
-    y = parallel::AttnForwardFuncWithCP(q, k, v, mask);
+    y = parallel::AttnForwardFuncWithCP(q, k, v, mask)
+            ->Transpose(1, 2)
+            ->Contiguous();
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = QueryKeyScores(q, k, n_rep_) *
-               (1.0f / std::sqrt(static_cast<float>(D)));
+    auto att = QueryKeyScores(q, k, n_rep_);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     if (mask) {
-      att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
+      att = ScaledMaskedSoftmax(att, mask, scale);
     } else {
       auto causal_mask = buffers_[kParamBiasName]->Slice(
           {0, 0, 0, 0}, {1, 1, T, T}, {1, 1, 1, 1});
-      att = att->MaskedFill(causal_mask == 0,
-                            -std::numeric_limits<float>::infinity());
+      att = (att * scale)
+                ->MaskedFill(causal_mask == 0,
+                             -std::numeric_limits<float>::infinity());
+      att = nn::function::Softmax(att, -1);
     }
-    att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
+    y = AttentionValues(att, v, n_rep_);
   }
-  // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
-  // C_local)
-  y = y->Transpose(1, 2)->Contiguous()->View({B, T, C_local});
+  // The non-CP product can write directly to projection order.
+  y = y->View({B, T, C_local});
   // output projection
   // (B, T, C_local) -> RowParallelLinear(C, C) -> (B, T, C)
   y = (*modules_[kCProjLayerName])({y})[0];

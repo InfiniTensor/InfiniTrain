@@ -145,6 +145,11 @@ class Split : public Function {
   Split(int64_t split_size, int dim = 0)
       : Function(kType), split_size_(split_size), dim_(dim) {}
 
+  // Split packed [B,T,Q+K+V,D] heads with equal K and V widths.
+  static std::vector<std::shared_ptr<Tensor>> QKV(
+      const std::shared_ptr<Tensor> &input, int64_t query_heads,
+      int64_t kv_heads);
+
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -156,6 +161,7 @@ class Split : public Function {
  private:
   const int64_t split_size_ = 0;
   const int dim_ = 0;
+  int64_t kv_heads_ = 0;
   std::vector<int64_t> input_dims_;
 };
 

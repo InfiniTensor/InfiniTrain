@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -17,6 +18,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
@@ -374,6 +376,198 @@ TEST_P(Qwen3ArchitectureTest, GroupedQueryScoresMatchRepeatedKeys) {
     scores->Backward(dy);
     compare(q->grad(), ref_q->grad(), q->Dims());
     compare(k->grad(), ref_k->grad(), k->Dims());
+  }
+}
+
+TEST_P(Qwen3ArchitectureTest, SharedValuesMatchRepeatedValuesAndGradients) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA BF16 value sharing";
+  }
+  RotaryFeedbackGuard guard;
+  auto &feedback = guard.feedback;
+  feedback.SetFallbackMode(utils::StrideFallbackMode::kNone);
+  feedback.SetFallbackOps({});
+  using Ptr = std::shared_ptr<Tensor>;
+  using Shape = std::vector<int64_t>;
+  constexpr int64_t batch = 2, groups = 2, time = 16, width = 24;
+  const auto sync = [&] {
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  };
+  const auto make = [&](const Shape &dims, int seed) {
+    int64_t count = 1;
+    for (const auto d : dims) {
+      count *= d;
+    }
+    std::vector<float> values(count);
+    for (int64_t i = 0; i < count; ++i) {
+      values[i] = static_cast<float>((i * 7 + seed) % 19 - 9) / 8.0f;
+    }
+    auto fp32 = std::make_shared<Tensor>(values.data(), dims,
+                                         DataType::kFLOAT32, device);
+    sync();
+    return std::make_shared<Tensor>(fp32->To(DataType::kBFLOAT16));
+  };
+  const auto compare = [&](const Ptr &x, const Ptr &ref) {
+    ASSERT_TRUE(x && ref);
+    ASSERT_EQ(x->Dims(), ref->Dims());
+    ASSERT_EQ(x->Dtype(), ref->Dtype());
+    const auto a = x->To(Device());
+    const auto b = ref->To(Device());
+    sync();
+    const auto *data = static_cast<const uint16_t *>(a.DataPtr());
+    EXPECT_TRUE(std::equal(data, data + a.NumElements(),
+                           static_cast<const uint16_t *>(b.DataPtr())));
+  };
+  for (int64_t replicas : {1, 2, 3, 4}) {
+    SCOPED_TRACE(replicas);
+    const int64_t heads = groups * replicas;
+    const int64_t keys = replicas == 3 ? 23 : 32;
+    // Use distinct matrices, a nonzero probability offset and a V slice
+    // with gaps between consecutive tokens, as in a packed QKV projection.
+    auto prob = make({batch + 1, heads, time, keys}, 11)
+                    ->Narrow(0, 1, batch)
+                    ->Detach()
+                    ->RequiresGrad();
+    auto v = make({batch, keys, heads + 2 * groups, width}, 5)
+                 ->Narrow(2, heads + groups, groups)
+                 ->Transpose(1, 2)
+                 ->Detach()
+                 ->RequiresGrad();
+    auto p0 = prob->Detach()->RequiresGrad();
+    auto v0 = v->Detach()->RequiresGrad();
+    auto dy = make({batch, heads, time, width}, 3)->Transpose(1, 2);
+    Ptr out, ref;
+    {
+      AutocastGuard autocast(device.type(), DataType::kBFLOAT16);
+      ref = p0->Matmul(RepeatKVHeads(v0, replicas))
+                ->Transpose(1, 2)
+                ->Contiguous();
+      feedback.ResetStats();
+      out = AttentionValues(prob, v, replicas);
+    }
+    ASSERT_TRUE(out->IsContiguous());
+    ASSERT_EQ(out->Dims(), (Shape{batch, time, heads, width}));
+    ASSERT_EQ(out->Dtype(), DataType::kBFLOAT16);
+    if (feedback.enabled()) {
+      const auto records = feedback.SnapshotRecords();
+      const bool shared = std::any_of(
+          records.begin(), records.end(),
+          [](const auto &r) { return r.reason == "shared_value_heads"; });
+      EXPECT_EQ(shared, replicas > 1 && keys % 8 == 0);
+    }
+    compare(out, ref);
+    ref->Backward(dy);
+    out->Backward(dy);
+    compare(prob->grad(), p0->grad());
+    compare(v->grad(), v0->grad());
+    feedback.SetFallbackOps({"GroupedAttentionValues"});
+    feedback.ResetStats();
+    {
+      AutocastGuard autocast(device.type(), DataType::kBFLOAT16);
+      compare(AttentionValues(prob->Detach(), v->Detach(), replicas), ref);
+    }
+    for (const auto &r : feedback.SnapshotRecords()) {
+      EXPECT_NE(r.reason, "shared_value_heads");
+    }
+    feedback.SetFallbackOps({});
+  }
+}
+
+TEST_P(Qwen3ArchitectureTest, ScaledMaskedSoftmaxMatchesExplicitStages) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA BF16 scaled masked softmax";
+  }
+  RotaryFeedbackGuard guard;
+  auto &feedback = guard.feedback;
+  feedback.SetFallbackMode(utils::StrideFallbackMode::kNone);
+  feedback.SetFallbackOps({});
+  using Ptr = std::shared_ptr<Tensor>;
+  constexpr int64_t batch = 2, heads = 3, time = 64, keys = 64;
+  const std::vector<int64_t> shape{batch, heads, time, keys};
+  // The forward scalar rounds to BF16, but its FP32 derivative must not.
+  constexpr float scale = 0.137f;
+  constexpr int64_t count = batch * heads * time * keys;
+  std::vector<float> logits(count), gradients(count);
+  for (int64_t i = 0; i < count; ++i) {
+    logits[i] = static_cast<float>((i * 7) % 137 - 68) / 5.0f;
+    gradients[i] = static_cast<float>((i * 17) % 97 - 48) / 11.0f;
+  }
+  // Every other column is padding. The last row has all keys visible.
+  std::vector<float> masks(time * keys * 2, 1.0f);
+  for (int64_t i = 0; i < time * keys; ++i) {
+    masks[2 * i + 1] = i % keys > i / keys ? 1.0f : 0.0f;
+  }
+  auto x = std::make_shared<Tensor>(logits.data(), shape, DataType::kFLOAT32,
+                                    device);
+  auto scores = std::make_shared<Tensor>(x->To(DataType::kBFLOAT16));
+  scores->set_requires_grad(true);
+  auto dy = std::make_shared<Tensor>(gradients.data(), shape,
+                                     DataType::kFLOAT32, device);
+  auto padded = std::make_shared<Tensor>(
+      masks.data(), std::vector<int64_t>{1, 1, time, 2 * keys},
+      DataType::kFLOAT32, device);
+  auto strided = padded->Slice(3, 1, 2 * keys, 2);
+  ASSERT_FALSE(strided->IsContiguous());
+  ASSERT_EQ(strided->StorageOffset(), 1);
+  auto compare = [&](const Ptr &actual, const Ptr &expected, DataType dtype) {
+    ASSERT_TRUE(actual && expected);
+    ASSERT_EQ(actual->Dims(), shape);
+    ASSERT_EQ(expected->Dims(), shape);
+    ASSERT_EQ(actual->Dtype(), dtype);
+    ASSERT_EQ(expected->Dtype(), dtype);
+    auto as_float = [](const Ptr &t) {
+      return t->Dtype() == DataType::kFLOAT32
+                 ? t
+                 : std::make_shared<Tensor>(t->To(DataType::kFLOAT32));
+    };
+    const auto got = as_float(actual);
+    const auto want = as_float(expected);
+    const auto a = got->To(Device());
+    const auto b = want->To(Device());
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    const auto *values = static_cast<const float *>(a.DataPtr());
+    const auto *reference = static_cast<const float *>(b.DataPtr());
+    for (int64_t i = 0; i < count; ++i) {
+      ASSERT_EQ(values[i], reference[i]) << "index " << i;
+      if (i % keys > (i / keys) % time) {
+        ASSERT_EQ(values[i], 0.0f) << "masked index " << i;
+      }
+    }
+  };
+  for (const auto &mask : {strided, strided->Contiguous()}) {
+    SCOPED_TRACE(mask->IsContiguous());
+    feedback.SetFallbackOps({});
+    auto scaled = scores * scale;
+    auto masked =
+        scaled->MaskedFill(mask, std::numeric_limits<float>::lowest());
+    auto ref = nn::function::Softmax(masked, -1);
+    auto out = ScaledMaskedSoftmax(scores, mask, scale);
+    ASSERT_NE(out->grad_fn(), nullptr);
+    ASSERT_EQ(out->grad_fn()->type(), "ScaledMaskedSoftmaxFunction");
+    compare(out, ref, DataType::kBFLOAT16);
+    // Follow the three original backward nodes to inspect the FP32 gradient
+    // before the BF16 leaf accumulator rounds it.
+    auto dy_bf16 = std::make_shared<Tensor>(dy->To(DataType::kBFLOAT16));
+    for (const auto &grad : {dy, dy_bf16}) {
+      auto dm = ref->grad_fn()->Backward({grad}).at(0);
+      auto ds = masked->grad_fn()->Backward({dm}).at(0);
+      auto dx = scaled->grad_fn()->Backward({ds}).at(0);
+      const auto grads = out->grad_fn()->Backward({grad});
+      ASSERT_EQ(grads.size(), 2);
+      EXPECT_EQ(grads[1], nullptr);
+      compare(grads[0], dx, grad->Dtype());
+    }
+    for (const auto *op : {"ScaledMaskedSoftmaxFunction", "MulScalarFunction",
+                           "MaskFunction", "SoftmaxFunction"}) {
+      SCOPED_TRACE(op);
+      feedback.SetFallbackOps({op});
+      auto fallback = ScaledMaskedSoftmax(scores, mask, scale);
+      ASSERT_NE(fallback->grad_fn(), nullptr);
+      EXPECT_EQ(fallback->grad_fn()->type(), "SoftmaxFunction");
+      compare(fallback, ref, DataType::kBFLOAT16);
+    }
   }
 }
 
