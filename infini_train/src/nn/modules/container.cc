@@ -8,6 +8,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/utils/global_module_hook_registry.h"
+#include "infini_train/include/utils/precision_check_config.h"
+
 namespace infini_train::nn {
 Sequential::Sequential(std::vector<std::shared_ptr<Module>> &&layers)
     : CloneableModule(kType) {
@@ -21,8 +27,28 @@ Sequential::Sequential(std::vector<std::shared_ptr<Module>> &&layers)
 std::vector<std::shared_ptr<Tensor>> Sequential::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   auto &x = const_cast<std::vector<std::shared_ptr<Tensor>> &>(input_tensors);
-  for (int idx = 0; idx < modules_.size(); ++idx) {
-    x = (*modules_[std::to_string(idx)])(x);
+  const bool allow_fusion =
+      !utils::GlobalModuleHookRegistry::Instance().HasModuleBackwardHooks() &&
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+          utils::PrecisionCheckLevel::kOff;
+  for (size_t idx = 0; idx < modules_.size(); ++idx) {
+    auto &cur = modules_[std::to_string(idx)];
+    if (allow_fusion && idx + 1 < modules_.size() &&
+        cur->type() == BatchNorm2d::kType) {
+      auto &next = modules_[std::to_string(idx + 1)];
+      if ((next->type() == ReLU::kType || next->type() == ReLU6::kType) &&
+          !cur->HasLocalHooks() && !next->HasLocalHooks()) {
+        if (auto *bn = dynamic_cast<BatchNorm2d *>(cur.get())) {
+          const auto act = (next->type() == ReLU::kType)
+                               ? autograd::BatchNormAct::kReLU
+                               : autograd::BatchNormAct::kReLU6;
+          x = bn->ForwardWithAct(x, act);
+          ++idx;
+          continue;
+        }
+      }
+    }
+    x = (*cur)(x);
   }
   return x;
 }

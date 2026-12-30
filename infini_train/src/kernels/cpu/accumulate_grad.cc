@@ -17,6 +17,30 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
   }
 }
 
+void SgdAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+                       const std::shared_ptr<Tensor> &param,
+                       const std::shared_ptr<Tensor> &momentum_buf,
+                       float learning_rate, float momentum,
+                       float weight_decay) {
+  const float *grad_data = static_cast<const float *>(grad->DataPtr());
+  float *param_data = static_cast<float *>(param->DataPtr());
+  float *buf_data =
+      momentum_buf ? static_cast<float *>(momentum_buf->DataPtr()) : nullptr;
+
+#pragma omp parallel for
+  for (size_t idx = 0; idx < grad->NumElements(); ++idx) {
+    float d_p = grad_data[idx];
+    if (weight_decay != 0.0f) {
+      d_p += weight_decay * param_data[idx];
+    }
+    if (momentum != 0.0f && buf_data != nullptr) {
+      buf_data[idx] = momentum * buf_data[idx] + d_p;
+      d_p = buf_data[idx];
+    }
+    param_data[idx] -= learning_rate * d_p;
+  }
+}
+
 void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &param,
                         const std::shared_ptr<Tensor> &m,
@@ -50,6 +74,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                   infini_train::kernels::cpu::kernel_name)
 
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SgdAccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
 
 #undef REGISTER_CPU_ACCUMULATE_GRAD_KERNEL

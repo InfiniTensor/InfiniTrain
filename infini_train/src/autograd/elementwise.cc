@@ -485,12 +485,18 @@ void Add::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   a_dims_ = input_tensors[0]->Dims();
   b_dims_ = input_tensors[1]->Dims();
+  can_alias_grad_ = (a_dims_ == b_dims_) && !input_tensors[0]->is_leaf() &&
+                    !input_tensors[1]->is_leaf();
 }
 
 std::vector<std::shared_ptr<Tensor>> Add::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+
+  if (can_alias_grad_ && grad_output->Dims() == a_dims_) {
+    return {grad_output, grad_output};
+  }
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
