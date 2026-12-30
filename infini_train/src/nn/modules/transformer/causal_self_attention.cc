@@ -259,8 +259,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   v = v->Transpose(1, 2);
 
   if (!use_context_parallel) {
-    // align n_head in GQA
-    k = RepeatKVHeads(k, n_rep_);
+    // The score product can share one key matrix across a query group.
     v = RepeatKVHeads(v, n_rep_);
   }
 
@@ -273,7 +272,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
+    auto att = QueryKeyScores(q, k, n_rep_) *
                (1.0f / std::sqrt(static_cast<float>(D)));
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());

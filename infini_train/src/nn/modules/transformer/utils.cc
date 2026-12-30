@@ -13,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -24,6 +25,35 @@
 
 namespace infini_train {
 namespace {
+
+// A transposed query cannot generally merge head and time axes. Move the
+// existing matmul autocast before this view so that no FP32 pack is needed.
+// The input is FP32 and its gradient from CUDA BF16 matmul is also FP32.
+class FoldQueryHeads final : public autograd::Function {
+ public:
+  static constexpr char kType[] = "FoldQueryHeadsFunction";
+  using Tensors = std::vector<std::shared_ptr<Tensor>>;
+
+  explicit FoldQueryHeads(int64_t replicas)
+      : Function(kType), replicas_(replicas) {}
+
+  Tensors Forward(const Tensors &inputs) override {
+    auto query = inputs.at(0);
+    original_ = query->Dims();
+    GetCurrentAutocastContext().Autocast("Matmul", query);
+    CHECK(query->Dtype() == DataType::kBFLOAT16 && query->IsContiguous());
+    return {query->View({original_[0], original_[1] / replicas_,
+                         original_[2] * replicas_, original_[3]})};
+  }
+
+  Tensors Backward(const Tensors &grads) override {
+    return {grads.at(0)->Reshape(original_)};
+  }
+
+ private:
+  int64_t replicas_;
+  std::vector<int64_t> original_;
+};
 
 // The two channels are views into an interleaved Q or K head. Widen them
 // while reading, instead of casting each component once for each product.
@@ -183,6 +213,49 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
   return x->View({B, H, 1, T, D})
       ->RepeatInterleave(n_rep, 2)
       ->View({B, H * n_rep, T, D});
+}
+
+std::shared_ptr<Tensor> QueryKeyScores(const std::shared_ptr<Tensor> &q,
+                                       const std::shared_ptr<Tensor> &k,
+                                       int64_t n_rep) {
+  const auto &x = q->Dims();
+  const auto &y = k->Dims();
+  CHECK_EQ(x.size(), 4);
+  CHECK_EQ(y.size(), 4);
+  CHECK_GT(n_rep, 0);
+  CHECK_EQ(x[0], y[0]);
+  CHECK_EQ(x[3], y[3]);
+  CHECK_EQ(x[1] % n_rep, 0);
+  CHECK_EQ(x[1] / n_rep, y[1]);
+  const auto device = q->GetDevice();
+  const auto cast = GetCurrentAutocastContext();
+  auto &feedback = utils::StrideFeedback::Instance();
+  if (n_rep > 1 && device.IsCUDA() && k->GetDevice() == device &&
+      cast.enabled && cast.device_type == device.type() &&
+      cast.autocast_dtype == DataType::kBFLOAT16 &&
+      q->Dtype() == DataType::kFLOAT32 && k->Dtype() == DataType::kFLOAT32 &&
+      x[0] > 0 && x[1] > 0 && x[2] > 0 && y[2] > 0 && x[3] > 0 &&
+      x[2] % 8 == 0 && y[2] % 8 == 0 && x[3] % 8 == 0 &&
+      x[2] <= std::numeric_limits<int>::max() / n_rep &&
+      feedback.AcceptsStridedForward(FoldQueryHeads::kType, device.type()) &&
+      feedback.AcceptsStridedBackward(FoldQueryHeads::kType, device.type()) &&
+      feedback.AcceptsStridedForward("MatmulFunction", device.type()) &&
+      feedback.AcceptsStridedForward("RepeatInterleaveFunction",
+                                     device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("GroupedQueryScores", device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("TransposeFunction", device.type()) &&
+      !feedback.ShouldUseLegacyViewOp("NoOpFunction", device.type())) {
+    // [B, G*R, T, D] -> [B, G, R*T, D]. The key is cast once per KV
+    // head. Its FP32 gradient is accumulated over R*T by the same GEMM.
+    auto folded = std::make_shared<FoldQueryHeads>(n_rep)->Apply({q})[0];
+    auto scores = folded->Matmul(k->Transpose(-2, -1));
+    feedback.Record("GroupedQueryScores", "forward", device.type(),
+                    utils::StrideSupportStatus::kDirectStrided,
+                    "fold_query_heads", q->Dims(), q->Strides(),
+                    q->StorageOffset());
+    return scores->View({x[0], x[1], x[2], y[2]});
+  }
+  return q->Matmul(RepeatKVHeads(k, n_rep)->Transpose(-2, -1));
 }
 
 std::shared_ptr<Tensor> ScaledDotProductAttention(

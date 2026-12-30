@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <algorithm>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -11,7 +12,9 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
@@ -280,6 +283,97 @@ TEST_P(Qwen3ArchitectureTest, RotarySharedHeadsRespectFallbackAndAutograd) {
                          "SplitFunction", "SliceFunction", "StackFunction",
                          "AddFunction", "SubFunction", "NoOpFunction"}) {
     check(Mode::kNone, op, false, false);
+  }
+}
+
+TEST_P(Qwen3ArchitectureTest, GroupedQueryScoresMatchRepeatedKeys) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA BF16 grouped attention scores";
+  }
+  auto &feedback = utils::StrideFeedback::Instance();
+  const auto forced = feedback.fallback_ops();
+  const bool native =
+      feedback.fallback_mode() == utils::StrideFallbackMode::kNone &&
+      !forced.contains("FoldQueryHeadsFunction") &&
+      !forced.contains("GroupedQueryScores") &&
+      !forced.contains("MatmulFunction") &&
+      !forced.contains("RepeatInterleaveFunction") &&
+      !forced.contains("NoOpFunction") && !forced.contains("TransposeFunction");
+  using Ptr = std::shared_ptr<Tensor>;
+  constexpr int64_t batch = 2, time = 16, groups = 2, width = 24;
+  auto sync = [&] {
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  };
+  auto make = [&](int64_t length, int64_t rows, int64_t cols, int64_t seed) {
+    std::vector<float> data(batch * length * rows * cols);
+    // Products and all partial sums fit exactly in FP32, including the
+    // reduction across repeated heads in the reference key gradient.
+    for (int64_t i = 0; i < static_cast<int64_t>(data.size()); ++i) {
+      data[i] = static_cast<float>((i * 7 + seed) % 19 - 9) / 8.0f;
+    }
+    auto x = std::make_shared<Tensor>(
+        data.data(), std::vector<int64_t>{batch, length, rows, cols},
+        DataType::kFLOAT32, device);
+    sync();
+    return x;
+  };
+  auto compare = [&](const Ptr &actual, const Ptr &expected,
+                     const std::vector<int64_t> &shape) {
+    ASSERT_TRUE(actual && expected);
+    ASSERT_EQ(actual->Dims(), shape);
+    ASSERT_EQ(expected->Dims(), shape);
+    ASSERT_EQ(actual->Dtype(), DataType::kFLOAT32);
+    ASSERT_EQ(expected->Dtype(), DataType::kFLOAT32);
+    const auto a = actual->To(Device());
+    const auto b = expected->To(Device());
+    sync();
+    const auto *values = static_cast<const float *>(a.DataPtr());
+    EXPECT_TRUE(std::equal(values, values + a.NumElements(),
+                           static_cast<const float *>(b.DataPtr())));
+  };
+  for (int64_t n_rep : {1, 2, 3, 4}) {
+    SCOPED_TRACE(n_rep);
+    const int64_t heads = groups * n_rep;
+    const int64_t keys = n_rep == 3 ? 23 : 24;
+    auto q =
+        make(time, heads, width, 3)->Transpose(1, 2)->Detach()->RequiresGrad();
+    auto k =
+        make(keys, groups, width, 5)->Transpose(1, 2)->Detach()->RequiresGrad();
+    if (native) {
+      ASSERT_FALSE(q->IsContiguous());
+      ASSERT_FALSE(k->IsContiguous());
+    }
+    auto ref_q = q->Detach()->RequiresGrad();
+    auto ref_k = k->Detach()->RequiresGrad();
+    auto dy = std::make_shared<Tensor>(
+                  make(time, heads, keys, 11)->To(DataType::kBFLOAT16))
+                  ->Transpose(1, 2);
+    Ptr scores, reference;
+    {
+      AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+      reference = ref_q->Matmul(RepeatKVHeads(ref_k, n_rep)->Transpose(-2, -1));
+      feedback.ResetStats();
+      scores = QueryKeyScores(q, k, n_rep);
+    }
+    if (feedback.enabled()) {
+      const auto records = feedback.SnapshotRecords();
+      const bool folded =
+          std::any_of(records.begin(), records.end(), [](const auto &r) {
+            return r.op_type == "GroupedQueryScores" &&
+                   r.reason == "fold_query_heads";
+          });
+      EXPECT_EQ(folded, native && n_rep > 1 && keys % 8 == 0);
+    }
+    ASSERT_EQ(scores->Dtype(), DataType::kBFLOAT16);
+    ASSERT_EQ(reference->Dtype(), DataType::kBFLOAT16);
+    compare(std::make_shared<Tensor>(scores->To(DataType::kFLOAT32)),
+            std::make_shared<Tensor>(reference->To(DataType::kFLOAT32)),
+            {batch, heads, time, keys});
+    reference->Backward(dy);
+    scores->Backward(dy);
+    compare(q->grad(), ref_q->grad(), q->Dims());
+    compare(k->grad(), ref_k->grad(), k->Dims());
   }
 }
 
