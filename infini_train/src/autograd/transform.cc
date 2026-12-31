@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <utility>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
@@ -8,6 +10,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/autograd/split_backward.h"
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
@@ -103,6 +106,16 @@ void RepeatInterleave::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &input = input_tensors[0];
   input_dims_ = input->Dims();
+  // Packed KV heads are [B,H,1,T,D] views of a wider [B,T,Q+K+V] row.
+  // Keep ordinary repeats, dense head-major inputs and reference runs
+  // unchanged.
+  const auto &s = input->Strides();
+  const auto &d = input_dims_;
+  token_major_grad_ = dim_ == 2 && d.size() == 5 && d[2] == 1 && d[1] > 1 &&
+                      d[3] > 1 && input->NumElements() > 0 && s[4] == 1 &&
+                      s[1] == d[4] && s[3] > d[1] * d[4] &&
+                      input->GetDevice().IsCUDA() &&
+                      view_options::KVGradLayout() && !ForceContiguousInputs();
 }
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
@@ -110,6 +123,17 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  if (token_major_grad_) {
+    // Swap H and T around the same strided reduction. Its dense result is
+    // [B,T,1,H,D], so the inverse view can merge H and D without a copy.
+    NoGradGuard no_grad;
+    auto dims = input_dims_;
+    std::swap(dims[1], dims[3]);
+    auto grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "RepeatInterleaveBackward"}, grad_output->Transpose(1, 3),
+        dims, dim_);
+    return {grad->Transpose(1, 3)};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
 }

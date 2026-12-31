@@ -1,12 +1,14 @@
 #include "infini_train/src/core/runtime/cuda/cuda_tensor_access.h"
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -26,6 +28,27 @@ namespace infini_train {
 using core::cuda::CudaSubmission;
 using core::cuda::TrackedCudaAccess;
 
+void core::cuda::WaitForHostCopy(Stream *stream) {
+  // The host buffer must be ready before returning. A stream synchronize
+  // here can also trim the async allocator's pool on every transfer. Query
+  // a marker instead, so later submissions cannot extend this wait.
+  CudaEvent copied(EventFlag::kBlockingSync);
+  copied.Record(static_cast<CudaStream *>(stream)->cuda_stream());
+  // Limit polling on long queues without relaxing the completion guarantee.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  auto result = copied.Query();
+  while (result == cudaErrorNotReady) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      result = copied.Synchronize();
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    result = copied.Query();
+  }
+  CUDA_CHECK(result);
+}
+
 TensorBuffer::StreamUses::StreamUses(core::Stream *stream)
     : allocation_stream(
           static_cast<core::cuda::CudaStream *>(stream)->cuda_stream()) {}
@@ -36,6 +59,7 @@ void TensorBuffer::StreamUses::Release(void *data) {
     CUDA_CHECK(cudaStreamWaitEvent(allocation_stream, entry.second, 0));
     CUDA_CHECK(cudaEventDestroy(entry.second));
   }
+  CUDA_CHECK(cudaEventDestroy(allocation_ready));
   CUDA_CHECK(cudaFreeAsync(data, allocation_stream));
 }
 
@@ -191,7 +215,15 @@ void core::TensorAccessGuard::Begin() {
   }
   try {
     for (const auto &request : state_->requests) {
-      request.buffer->stream_uses_->accesses.push_back(request.access);
+      auto &uses = *request.buffer->stream_uses_;
+      const auto consumer = request.access.submission->stream;
+      // A completed host copy can retire the tracked write. Preserve an
+      // explicit device-side allocation dependency for foreign streams.
+      if (consumer != uses.allocation_stream) {
+        core::DeviceGuard guard(request.buffer->GetDevice());
+        CUDA_CHECK(cudaStreamWaitEvent(consumer, uses.allocation_ready, 0));
+      }
+      uses.accesses.push_back(request.access);
     }
   } catch (...) {
     for (const auto &request : state_->requests) {
@@ -256,6 +288,9 @@ void core::TensorAccessGuard::RecordAllocation(TensorBuffer &buffer) {
   }
   buffer.stream_uses_->accesses.push_back(
       {0, buffer.Size(), true, std::move(submission)});
+  auto &ready = buffer.stream_uses_->allocation_ready;
+  CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventRecord(ready, stream));
 }
 
 }  // namespace infini_train

@@ -18,6 +18,10 @@
 
 #include "infini_train/src/kernels/common/strided_layout.h"
 
+#ifdef USE_CUDA
+#include "infini_train/src/core/runtime/cuda/cuda_tensor_access.h"
+#endif
+
 namespace infini_train {
 namespace {
 
@@ -219,6 +223,12 @@ void Tensor::CopyFrom(const Tensor &src) {
   MarkModified();
   access.Finish();
   if (dst_dev != src_dev) {
+#ifdef USE_CUDA
+    if (execution_device.IsCUDA()) {
+      core::cuda::WaitForHostCopy(stream);
+      return;
+    }
+#endif
     impl->SynchronizeStream(stream);
   }
 }

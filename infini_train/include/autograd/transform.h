@@ -94,6 +94,7 @@ class RepeatInterleave : public Function {
   int64_t repeat_ = 0;
   int64_t dim_ = 0;
   std::vector<int64_t> input_dims_;
+  bool token_major_grad_ = false;
 };
 
 class Split : public Function {

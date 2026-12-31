@@ -1,11 +1,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 #include <cuda_runtime_api.h>
 
@@ -13,6 +15,7 @@
 
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/stream_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
@@ -280,6 +283,39 @@ TEST_F(StreamGuardTest, BlasHandleFollowsNestedStreamGuards) {
     expect_blas_stream(first.get());
   }
   expect_blas_stream(original_stream0_);
+}
+
+TEST_F(StreamGuardTest, HostCopiesCompleteOnGuardedStreamBeforeReturn) {
+  std::unique_ptr<core::Stream> writer(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  std::unique_ptr<core::Stream> reader(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  std::vector<float> values(65536, 3.0f);
+  const std::vector<int64_t> dims{65536};
+  std::shared_ptr<Tensor> device_tensor;
+  {
+    core::StreamGuard guard(device0_, writer.get());
+    device_tensor = std::make_shared<Tensor>(values.data(), dims,
+                                             DataType::kFLOAT32, device0_);
+    values.assign(values.size(), -1.0f);
+  }
+  // The upload has completed, even if later work on the writer is pending.
+  {
+    PendingStream pending(writer.get());
+    core::StreamGuard guard(device0_, reader.get());
+    auto host = std::make_shared<Tensor>(dims, DataType::kFLOAT32);
+    host->CopyFrom(*device_tensor);
+    const auto *data = static_cast<const float *>(host->DataPtr());
+    EXPECT_FLOAT_EQ(data[0], 3.0f);
+    EXPECT_FLOAT_EQ(data[values.size() - 1], 3.0f);
+    host->Fill(7.0f);
+    device_tensor->CopyFrom(*host);
+    host->Fill(-2.0f);
+  }
+  auto snapshot = device_tensor->To(Device());
+  const auto *data = static_cast<const float *>(snapshot.DataPtr());
+  EXPECT_FLOAT_EQ(data[0], 7.0f);
+  EXPECT_FLOAT_EQ(data[values.size() - 1], 7.0f);
 }
 
 TEST_F(StreamGuardTest, AllocationAndGemmFollowGuardedStream) {

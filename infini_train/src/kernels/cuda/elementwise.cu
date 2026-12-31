@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/common/common.h"
@@ -211,6 +213,105 @@ bool TryLaunchStridedAdd(float *output, const Tensor &a, const Tensor &b,
       static_cast<const float *>(b.DataPtr()), rows, columns, *a_row, *b_row);
   CUDA_CHECK(cudaGetLastError());
   return true;
+}
+
+// RMSNorm multiplies [*,C] by either [*,1] or [C]. The left input may
+// have padding between rows, while its gradient is always dense.
+struct MulLayout {
+  size_t rows;
+  size_t columns;
+  size_t row_stride;
+  bool per_row;
+};
+
+std::optional<MulLayout> BroadcastMulLayout(const Tensor &a, const Tensor &b) {
+  if (!view_options::BroadcastMul()) {
+    return std::nullopt;
+  }
+  const auto &x = a.Dims();
+  const auto &y = b.Dims();
+  if (a.Dtype() != DataType::kFLOAT32 || b.Dtype() != DataType::kFLOAT32 ||
+      x.size() < 2 || x.back() < kLogicalWarpSize || a.NumElements() == 0 ||
+      a.Strides().back() != 1 || !b.IsContiguous()) {
+    return std::nullopt;
+  }
+  const bool per_row = y.size() == x.size() && y.back() == 1 &&
+                       std::equal(x.begin(), x.end() - 1, y.begin());
+  if (!per_row && !(y.size() == 1 && y.front() == x.back())) {
+    return std::nullopt;
+  }
+  const auto stride = FlattenedStride(a, x.size() - 1);
+  const size_t columns = x.back();
+  const size_t rows = a.NumElements() / columns;
+  if (!stride || rows > std::numeric_limits<int>::max() ||
+      columns > std::numeric_limits<int>::max()) {
+    return std::nullopt;
+  }
+  return MulLayout{rows, columns, static_cast<size_t>(*stride), per_row};
+}
+
+constexpr int kMulThreads = 256;
+constexpr int kMulRowsPerTile = 16;
+
+template <int Width>
+__global__ void BroadcastMulForwardKernel(const float *x, const float *scale,
+                                          float *y, MulLayout layout) {
+  using Vec = aligned_vector<float, Width>;
+  const size_t row = blockIdx.x;
+  for (size_t col = threadIdx.x * Width; col < layout.columns;
+       col += blockDim.x * Width) {
+    auto values =
+        *reinterpret_cast<const Vec *>(x + row * layout.row_stride + col);
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+      values.val[i] *= scale[layout.per_row ? row : col + i];
+    }
+    *reinterpret_cast<Vec *>(y + row * layout.columns + col) = values;
+  }
+}
+
+// One block owns the whole scale gradient. No zero-fill or atomics.
+__global__ void RowMulBackwardKernel(const float *x, const float *scale,
+                                     const float *dy, float *dx, float *ds,
+                                     MulLayout layout) {
+  using Reduce = cub::BlockReduce<float, kMulThreads>;
+  __shared__ Reduce::TempStorage storage;
+  const size_t row = blockIdx.x;
+  float sum = 0.f;
+  for (size_t col = threadIdx.x; col < layout.columns; col += blockDim.x) {
+    const size_t index = row * layout.columns + col;
+    dx[index] = dy[index] * scale[row];
+    sum += dy[index] * x[row * layout.row_stride + col];
+  }
+  const float total = Reduce(storage).Sum(sum);
+  if (threadIdx.x == 0) {
+    ds[row] = total;
+  }
+}
+
+// Adjacent threads reduce adjacent channels. Each thread writes one
+// partial sum per channel, even when the grid spans multiple row tiles.
+__global__ void ChannelMulBackwardKernel(const float *x, const float *scale,
+                                         const float *dy, float *dx, float *ds,
+                                         MulLayout layout) {
+  const size_t col = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= layout.columns) {
+    return;
+  }
+  float sum = 0.f;
+  for (size_t row = blockIdx.y; row < layout.rows; row += gridDim.y) {
+    const size_t index = row * layout.columns + col;
+    dx[index] = dy[index] * scale[col];
+    sum += dy[index] * x[row * layout.row_stride + col];
+  }
+  atomicAdd(ds + col, sum);
+}
+
+cudaStream_t MulStream(const Tensor &input) {
+  const auto device = input.GetDevice();
+  return dynamic_cast<core::cuda::CudaStream *>(
+             core::GetDeviceGuardImpl(device.type())->GetStream(device))
+      ->cuda_stream();
 }
 
 // Fast path backward: no broadcast, contiguous — skip CalcOffset entirely
@@ -1588,6 +1689,25 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> SubBackward(
 
 std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
+  if (const auto layout = BroadcastMulLayout(*a, *b)) {
+    auto output =
+        std::make_shared<Tensor>(a->Dims(), a->Dtype(), a->GetDevice());
+    const auto stream = MulStream(*a);
+    const auto *x = static_cast<const float *>(a->DataPtr());
+    const auto *scale = static_cast<const float *>(b->DataPtr());
+    auto *y = static_cast<float *>(output->DataPtr());
+    if (layout->columns % 4 == 0 && layout->row_stride % 4 == 0 &&
+        reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(y) % 16 == 0) {
+      BroadcastMulForwardKernel<4>
+          <<<layout->rows, kMulThreads, 0, stream>>>(x, scale, y, *layout);
+    } else {
+      BroadcastMulForwardKernel<1>
+          <<<layout->rows, kMulThreads, 0, stream>>>(x, scale, y, *layout);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return output;
+  }
   DISPATCH(a->Dtype(),
            return BinaryForward(
                a, b, [] __device__(auto x, auto y) { return Mul(x, y); });
@@ -1597,6 +1717,37 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  if (const auto layout = BroadcastMulLayout(*a, *b);
+      layout && grad_output->Dtype() == DataType::kFLOAT32 &&
+      grad_output->Dims() == a->Dims() && grad_output->IsContiguous()) {
+    if (!a->IsContiguous()) {
+      RecordStrideFeedback("MulBackward", 1, *a, StridePath::kDirect,
+                           "broadcast Mul reads strided rows");
+    }
+    auto grad_a =
+        std::make_shared<Tensor>(a->Dims(), a->Dtype(), a->GetDevice());
+    auto grad_b =
+        std::make_shared<Tensor>(b->Dims(), b->Dtype(), b->GetDevice());
+    const auto stream = MulStream(*a);
+    const auto *x = static_cast<const float *>(a->DataPtr());
+    const auto *scale = static_cast<const float *>(b->DataPtr());
+    const auto *dy = static_cast<const float *>(grad_output->DataPtr());
+    auto *dx = static_cast<float *>(grad_a->DataPtr());
+    auto *ds = static_cast<float *>(grad_b->DataPtr());
+    if (layout->per_row) {
+      RowMulBackwardKernel<<<layout->rows, kMulThreads, 0, stream>>>(
+          x, scale, dy, dx, ds, *layout);
+    } else {
+      grad_b->Fill(0.f);
+      const dim3 grid(
+          CEIL_DIV(layout->columns, kMulThreads),
+          std::min<size_t>(CEIL_DIV(layout->rows, kMulRowsPerTile), 65535));
+      ChannelMulBackwardKernel<<<grid, kMulThreads, 0, stream>>>(
+          x, scale, dy, dx, ds, *layout);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return {grad_a, grad_b};
+  }
   DISPATCH_WITH_DEFAULT(
       grad_output->Dtype(),
       return BinaryBackward(

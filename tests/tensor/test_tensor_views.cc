@@ -56,6 +56,11 @@ TEST(TensorViewOptionsTest, OptimizationsDefaultOnAndRespectOverrides) {
   check("INFINITRAIN_STRIDED_COPY_BY_WIDTH", view_options::CopyByWidth());
   check("INFINITRAIN_FUSED_ROPE", view_options::FuseRoPE());
   check("INFINITRAIN_FUSED_QKV_SPLIT", view_options::FuseQkvSplit());
+  check("INFINITRAIN_REUSE_MATMUL_GRAD_CAST",
+        view_options::ReuseMatmulGradCast());
+  check("INFINITRAIN_REPEAT_ROWS", view_options::RepeatRows());
+  check("INFINITRAIN_KV_GRAD_LAYOUT", view_options::KVGradLayout());
+  check("INFINITRAIN_BROADCAST_MUL", view_options::BroadcastMul());
 }
 
 class TensorViewTest : public test::InfiniTrainTest {};
@@ -844,6 +849,50 @@ TEST_P(TensorViewTest, RepeatInterleaveReadsTransposedHeadsAndPaddedGradients) {
   EXPECT_EQ(ReadValues(*x->grad()), gradient);
 }
 
+TEST_P(TensorViewTest, PackedValueGradientRestoresTokenRows) {
+  using Shape = std::vector<int64_t>;
+  auto packed = std::make_shared<Tensor>(Shape{2, 3, 256}, DataType::kFLOAT32,
+                                         GetDevice(), true);
+  packed->Fill(1.f);
+  auto value = packed->Split({128, 64, 64}, 2, true)[2];
+  auto heads =
+      value->View({2, 3, 2, 32})->Transpose(1, 2)->View({2, 2, 1, 3, 32});
+  auto repeated = heads->RepeatInterleave(2, 2);
+  std::vector<float> padded(2 * 2 * 2 * 3 * 33);
+  std::iota(padded.begin(), padded.end(), -300.f);
+  auto dy = std::make_shared<Tensor>(padded.data(), Shape{2, 2, 2, 3, 33},
+                                     DataType::kFLOAT32, GetDevice())
+                ->Narrow(4, 1, 32);
+  std::vector<float> expected(packed->NumElements(), 0.f);
+  for (int b = 0; b < 2; ++b) {
+    for (int h = 0; h < 2; ++h) {
+      for (int t = 0; t < 3; ++t) {
+        for (int c = 0; c < 32; ++c) {
+          const int start = ((b * 2 + h) * 6 + t) * 33 + c + 1;
+          expected[(b * 3 + t) * 256 + 192 + h * 32 + c] =
+              padded[start] + padded[start + 3 * 33];
+        }
+      }
+    }
+  }
+  // Inspect the actual gradient before accumulation can make a dense copy.
+  const bool token_major = GetDevice().IsCUDA() &&
+                           view_options::KVGradLayout() &&
+                           !ForceContiguousInputs();
+  bool observed = false;
+  repeated->grad_fn()->RegisterBackwardPostHook(
+      [&](auto *, const auto &inputs, const auto &) {
+        observed = true;
+        auto rows = inputs.at(0)->View({2, 2, 3, 32})->Transpose(1, 2);
+        EXPECT_EQ(rows->IsContiguous(), token_major);
+        EXPECT_EQ(rows->Reshape({2, 3, 64})->SharesStorage(*rows), token_major);
+      });
+  repeated->Backward(dy);
+  EXPECT_TRUE(observed);
+  ASSERT_NE(packed->grad(), nullptr);
+  EXPECT_EQ(ReadValues(*packed->grad()), expected);
+}
+
 TEST_P(TensorViewTest, RepeatInterleaveForwardReadsNoncontiguousView) {
   if (!GetDevice().IsCUDA()) {
     GTEST_SKIP() << "CUDA-only test";
@@ -998,6 +1047,49 @@ TEST_P(TensorViewTest, AddReadsStridedRowsOnEitherSide) {
   // A transposed prefix and implicit broadcasting require the general path.
   EXPECT_EQ(ReadValues(*padded->Transpose(0, 1)->Add(dense)), transposed);
   EXPECT_EQ(ReadValues(*padded->Add(dense->Narrow(2, 0, 1))), broadcast);
+}
+
+TEST_P(TensorViewTest, BroadcastMulRowsAndChannelsWithOffsets) {
+  using Shape = std::vector<int64_t>;
+  for (int64_t width : {257, 512}) {
+    // Odd width stresses a partial tile. The aligned case spans two tiles.
+    const int64_t pad = width == 512 ? 4 : 1;
+    const int64_t stride = width + pad;
+    for (bool per_row : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << width << " per_row=" << per_row);
+      constexpr int64_t rows = 2 * 17;
+      const Shape scale_dims = per_row ? Shape{2, 17, 1} : Shape{width};
+      std::vector<float> scales(per_row ? rows : width);
+      std::vector<float> values(rows * stride, -33.f), dy(rows * width);
+      std::vector<float> y(dy.size()), dx(values.size()), ds(scales.size());
+      for (size_t i = 0; i < scales.size(); ++i) {
+        scales[i] = static_cast<int>(i % 5) - 2;
+      }
+      for (int64_t i = 0; i < rows * width; ++i) {
+        const auto src = i / width * stride + pad + i % width;
+        const auto scale = per_row ? i / width : i % width;
+        values[src] = i % 13 - 6;
+        dy[i] = i % 7 - 3;
+        y[i] = values[src] * scales[scale];
+        dx[src] = dy[i] * scales[scale];
+        ds[scale] += dy[i] * values[src];
+      }
+      auto base = std::make_shared<Tensor>(values.data(), Shape{2, 17, stride},
+                                           DataType::kFLOAT32, GetDevice());
+      auto scale = std::make_shared<Tensor>(scales.data(), scale_dims,
+                                            DataType::kFLOAT32, GetDevice());
+      base->set_requires_grad(true);
+      scale->set_requires_grad(true);
+      auto output = base->Narrow(2, pad, width)->Mul(scale);
+      EXPECT_EQ(ReadValues(*output), y);
+      output->Backward(std::make_shared<Tensor>(
+          dy.data(), output->Dims(), DataType::kFLOAT32, GetDevice()));
+      ASSERT_NE(base->grad(), nullptr);
+      ASSERT_NE(scale->grad(), nullptr);
+      EXPECT_EQ(ReadValues(*base->grad()), dx);
+      EXPECT_EQ(ReadValues(*scale->grad()), ds);
+    }
+  }
 }
 
 TEST_P(TensorViewTest, MulBackwardPromotesStridedLeftInput) {

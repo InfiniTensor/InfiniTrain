@@ -13,6 +13,9 @@
 
 namespace infini_train {
 namespace core::cuda {
+// Called after publishing the copy's storage accesses.
+void WaitForHostCopy(Stream *stream);
+
 struct CudaSubmission {
   cudaStream_t stream;
   uint64_t sequence = 0;
@@ -33,6 +36,9 @@ struct TensorBuffer::StreamUses {
 
   // The CUDA runtime owns the stream handles for the process lifetime.
   cudaStream_t allocation_stream;
+  // Immutable marker immediately following cudaMallocAsync. A wait on this
+  // marker must never order unrelated later writes to the same storage.
+  cudaEvent_t allocation_ready = nullptr;
   std::mutex mutex;
   std::unordered_map<cudaStream_t, cudaEvent_t> last_use;
   std::vector<core::cuda::TrackedCudaAccess> accesses;

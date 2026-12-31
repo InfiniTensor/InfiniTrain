@@ -33,6 +33,10 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/init.h"
 
+#ifdef USE_CUDA
+#include "infini_train/src/core/runtime/cuda/cuda_tensor_access.h"
+#endif
+
 namespace infini_train {
 namespace {
 
@@ -154,11 +158,13 @@ Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                         ? core::MemcpyKind::kD2D
                         : core::MemcpyKind::kH2D,
                     stream);
-  if (device.type() == Device::DeviceType::kCUDA) {
+#ifdef USE_CUDA
+  if (device.IsCUDA()) {
     access.Finish();
     // The caller can release or modify the host data after construction.
-    impl->SynchronizeStream(stream);
+    core::cuda::WaitForHostCopy(stream);
   }
+#endif
 }
 
 void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data,
