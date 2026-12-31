@@ -37,6 +37,22 @@ inline bool StridedAdd() {
   return enabled;
 }
 
+inline bool MixedAdd() {
+  static const bool enabled = OptimizationEnabled("INFINITRAIN_MIXED_ADD");
+  return enabled;
+}
+
+inline bool AutocastDataOnly() {
+  static const bool enabled =
+      OptimizationEnabled("INFINITRAIN_AUTOCAST_DATA_ONLY");
+  return enabled;
+}
+
+inline bool ExpandReduce() {
+  static const bool enabled = OptimizationEnabled("INFINITRAIN_EXPAND_REDUCE");
+  return enabled;
+}
+
 inline bool CopyByWidth() {
   static const bool enabled =
       OptimizationEnabled("INFINITRAIN_STRIDED_COPY_BY_WIDTH");

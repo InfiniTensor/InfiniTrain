@@ -161,7 +161,7 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
-              arg = std::make_shared<Tensor>(arg->To(target_dtype));
+              arg = CastForCompute(*arg, target_dtype);
             }
           }
         }
@@ -178,6 +178,9 @@ struct AutocastContext {
 
     (cast_arg(args), ...);
   }
+
+ private:
+  static std::shared_ptr<Tensor> CastForCompute(Tensor &input, DataType dtype);
 };
 
 // Global thread-local storage for autocast context

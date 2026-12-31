@@ -24,6 +24,8 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/autograd/split_backward.h"
+#include "infini_train/src/kernels/common/strided_layout.h"
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train {
 namespace {
@@ -381,7 +383,9 @@ std::shared_ptr<Tensor> Tensor::Expand(const Shape &shape) {
   for (size_t axis = 0; axis < shape.size(); ++axis) {
     if (axis < leading) {
       CHECK_GE(shape[axis], 0);
-      sum_axes.push_back(axis);
+      if (shape[axis] > 1) {
+        sum_axes.push_back(axis);
+      }
       continue;
     }
     const auto size = Dims()[axis - leading];
@@ -405,10 +409,24 @@ std::shared_ptr<Tensor> Tensor::Expand(const Shape &shape) {
                  result->Fill(0.0);
                  return result;
                }
-               for (auto axis : sum_axes) {
-                 if (gradient->Dims()[axis] != 1) {
-                   gradient = gradient->Sum(axis, true);
+               // A single dense sum already needs just one pass.
+               if (!sum_axes.empty() &&
+                   (sum_axes.size() > 1 || !gradient->IsContiguous()) &&
+                   gradient->Dtype() == DataType::kFLOAT32 &&
+                   gradient->Dims().size() <= kernels::kMaxStridedRank &&
+                   view_options::ExpandReduce() && !ForceContiguousInputs()) {
+                 const Dispatcher::KeyT key{gradient->GetDevice().type(),
+                                            "ExpandBackward"};
+                 auto &dispatcher = Dispatcher::Instance();
+                 if (dispatcher.HasKernel(key)) {
+                   return dispatcher.GetKernel(key)
+                       .Call<std::shared_ptr<Tensor>,
+                             const std::shared_ptr<Tensor> &, const Shape &>(
+                           gradient, dims);
                  }
+               }
+               for (auto axis : sum_axes) {
+                 gradient = gradient->Sum(axis, true);
                }
                return gradient->Reshape(dims);
              })

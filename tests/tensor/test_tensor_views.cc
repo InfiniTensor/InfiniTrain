@@ -53,6 +53,9 @@ TEST(TensorViewOptionsTest, OptimizationsDefaultOnAndRespectOverrides) {
         view_options::ReuseLinearGradCast());
   check("INFINITRAIN_CAST_COALESCE_DIMS", view_options::CoalesceCastDims());
   check("INFINITRAIN_STRIDED_ADD", view_options::StridedAdd());
+  check("INFINITRAIN_MIXED_ADD", view_options::MixedAdd());
+  check("INFINITRAIN_AUTOCAST_DATA_ONLY", view_options::AutocastDataOnly());
+  check("INFINITRAIN_EXPAND_REDUCE", view_options::ExpandReduce());
   check("INFINITRAIN_STRIDED_COPY_BY_WIDTH", view_options::CopyByWidth());
   check("INFINITRAIN_FUSED_ROPE", view_options::FuseRoPE());
   check("INFINITRAIN_FUSED_QKV_SPLIT", view_options::FuseQkvSplit());
@@ -64,6 +67,17 @@ TEST(TensorViewOptionsTest, OptimizationsDefaultOnAndRespectOverrides) {
 }
 
 class TensorViewTest : public test::InfiniTrainTest {};
+
+size_t KernelReads(const Device &device, const std::string &name) {
+  size_t count = 0;
+  for (const auto &entry : GetStrideFeedback()) {
+    if (entry.device == device.type() && entry.kernel == name &&
+        entry.operand == 0) {
+      count += entry.count;
+    }
+  }
+  return count;
+}
 
 std::vector<float> ReadValues(const Tensor &src) {
   Tensor host(src.Dims(), src.Dtype(), Device());
@@ -236,6 +250,34 @@ TEST_P(TensorViewTest, ExpandBackwardReducesNonUniformGradientsAlongEachAxis) {
   auto rows = std::make_shared<Tensor>(padded, Shape{2, 2, 3},
                                        DataType::kFLOAT32, GetDevice());
   check({2, 1, 2}, rows->Narrow(2, 1, 2), {4, 6, 12, 14});
+  check({}, dy->Transpose(0, 1), {21});
+  check({1, 3}, dy->Narrow(0, 0, 1)->Expand({513, 3}), {513, 1026, 1539});
+  check({1, 3}, dy->Narrow(0, 0, 0), {0, 0, 0});
+  Shape high_rank(kernels::kMaxStridedRank + 1, 1);
+  high_rank.front() = 2;
+  high_rank.back() = 3;
+  check({}, dy->View(high_rank), {21});
+}
+
+TEST_P(TensorViewTest, ExpandBackwardReadsSeparatedAxesWithoutPacking) {
+  // Reduce a leading and a trailing axis with padding between adjacent rows.
+  using Shape = std::vector<int64_t>;
+  const float data[] = {0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12};
+  auto storage = std::make_shared<Tensor>(data, Shape{2, 2, 4},
+                                          DataType::kFLOAT32, GetDevice());
+  auto dy = storage->Narrow(2, 1, 3)->Transpose(1, 2);
+  auto x = std::make_shared<Tensor>(Shape{3, 1}, DataType::kFLOAT32,
+                                    GetDevice(), true);
+  const auto direct = KernelReads(GetDevice(), "ExpandBackward");
+  const auto sums = KernelReads(GetDevice(), "SumForward");
+  x->Expand({2, 3, 2})->Backward(dy);
+  if (view_options::StrideFeedback()) {
+    const bool fused = view_options::ExpandReduce() && !ForceContiguousInputs();
+    EXPECT_EQ(KernelReads(GetDevice(), "ExpandBackward") - direct,
+              fused ? 1u : 0u);
+    EXPECT_EQ(KernelReads(GetDevice(), "SumForward") - sums, fused ? 0u : 2u);
+  }
+  test::ExpectTensorFloatEqual(x->grad(), {22, 26, 30});
 }
 
 TEST_P(TensorViewTest, FirstGradientAccumulatesFromAnIndependentTemporary) {
@@ -1001,6 +1043,47 @@ TEST_P(TensorViewTest, CastFloat32ToBFloat16AcrossStridedLayouts) {
   auto broadcast = odd->Narrow(0, 0, 1)->Expand(odd->Dims());
   ASSERT_EQ(broadcast->Strides()[0], 0);
   check(broadcast, {1, 3, 5, 7, 1, 3, 5, 7});
+}
+
+TEST_P(TensorViewTest, MixedAddPromotesWithoutATemporary) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "CUDA mixed-precision Add";
+  }
+  using Shape = std::vector<int64_t>;
+  const float values[] = {0, 1, 2, 3, 0, 4, 5, 6};
+  auto storage = std::make_shared<Tensor>(values, Shape{2, 4},
+                                          DataType::kFLOAT32, GetDevice());
+  auto low = std::make_shared<Tensor>(storage->To(DataType::kBFLOAT16))
+                 ->Narrow(1, 1, 3);
+  auto high = std::make_shared<Tensor>(Shape{2, 3}, DataType::kFLOAT32,
+                                       GetDevice(), true);
+  constexpr float delta = 1.f / 1024;
+  high->Fill(delta);
+  low->set_requires_grad(true);
+  const auto before = KernelReads(GetDevice(), "Cast");
+  auto sum = high->Add(low);
+  auto reverse = low->Add(high);
+  if (view_options::StrideFeedback()) {
+    const bool fused = view_options::MixedAdd() && !ForceContiguousInputs();
+    EXPECT_EQ(KernelReads(GetDevice(), "Cast") - before, fused ? 0u : 2u);
+  }
+  const std::vector<float> expected{1 + delta, 2 + delta, 3 + delta,
+                                    4 + delta, 5 + delta, 6 + delta};
+  test::ExpectTensorFloatEqual(sum, expected);
+  test::ExpectTensorFloatEqual(reverse, expected);
+  test::ExpectTensorFloatEqual(high->Add(low->ContiguousCopy()), expected);
+  test::ExpectTensorFloatEqual(
+      high->Add(low->Narrow(0, 0, 1)),
+      {1 + delta, 2 + delta, 3 + delta, 1 + delta, 2 + delta, 3 + delta});
+  auto dy = storage->Narrow(1, 1, 3);
+  auto repeated = low->Narrow(0, 0, 1)->Expand(dy->Dims());
+  test::ExpectTensorFloatEqual(repeated->Add(dy), {2, 4, 6, 5, 7, 9});
+  sum->Backward(dy);
+  test::ExpectTensorFloatEqual(high->grad(), {1, 2, 3, 4, 5, 6});
+  ASSERT_NE(low->grad(), nullptr);
+  EXPECT_EQ(low->grad()->Dtype(), DataType::kBFLOAT16);
+  EXPECT_EQ(ReadValues(low->grad()->To(DataType::kFLOAT32)),
+            (std::vector<float>{1, 2, 3, 4, 5, 6}));
 }
 
 TEST_P(TensorViewTest, AddReadsStridedRowsOnEitherSide) {

@@ -10,6 +10,10 @@
 
 namespace infini_train::kernels::cuda {
 
+struct DenseIndex {
+  __device__ size_t Offset(size_t index) const { return index; }
+};
+
 struct StridedIndex : StridedLayout {
   __device__ size_t Offset(size_t index) const {
     if (rank == 0) {

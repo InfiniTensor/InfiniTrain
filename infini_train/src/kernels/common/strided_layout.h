@@ -22,6 +22,32 @@ struct StridedLayout {
   int64_t strides[kMaxStridedRank]{};
 };
 
+// Each output element selects one base offset. The same reduction offsets
+// apply at every base, including when the upstream gradient has zero strides.
+inline bool SplitExpandAxes(const Tensor &gradient,
+                            const std::vector<int64_t> &input_dims,
+                            StridedLayout &kept, StridedLayout &reduced) {
+  const auto &sizes = gradient.Dims();
+  if (gradient.NumElements() == 0 || sizes.size() > kMaxStridedRank ||
+      sizes.size() < input_dims.size()) {
+    return false;
+  }
+  const size_t leading = sizes.size() - input_dims.size();
+  kept.rank = reduced.rank = 0;
+  for (size_t axis = 0; axis < sizes.size(); ++axis) {
+    const auto target = axis < leading ? 1 : input_dims[axis - leading];
+    if (target != 1 && target != sizes[axis]) {
+      return false;
+    }
+    if (sizes[axis] > 1) {
+      auto &layout = target == 1 ? reduced : kept;
+      layout.sizes[layout.rank] = sizes[axis];
+      layout.strides[layout.rank++] = gradient.Strides()[axis];
+    }
+  }
+  return reduced.rank != 0;
+}
+
 inline bool PackStrides(const Tensor &tensor, StridedLayout &out,
                         bool coalesce = true) {
   out.rank = 0;

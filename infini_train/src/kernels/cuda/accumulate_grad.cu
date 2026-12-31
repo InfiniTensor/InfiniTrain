@@ -18,10 +18,6 @@
 namespace infini_train::kernels::cuda {
 namespace {
 
-struct DenseIndex {
-  __device__ size_t Offset(size_t index) const { return index; }
-};
-
 // Gradients and Adam moments are dense in logical parameter order. Specialize
 // only the parameter index so dense updates keep the original address math.
 template <typename Launch>

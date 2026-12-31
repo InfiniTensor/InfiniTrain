@@ -168,6 +168,21 @@ struct AddOp {
   }
 };
 
+// Residual adds promote BF16 to FP32. Widen each value at its use site so
+// there is no full-size FP32 temporary to write and read back.
+template <typename Index>
+__global__ void MixedAddKernel(float *output, const float *high,
+                               const nv_bfloat16 *low, size_t count,
+                               Index high_layout, Index low_layout) {
+  const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += step) {
+    const auto x = high[high_layout.Offset(i)];
+    const auto y = low[low_layout.Offset(i)];
+    output[i] = common::cuda::Add(x, common::cuda::Cast<float>(y));
+  }
+}
+
 // Map blocks to contiguous row tiles. Columns with a non-unit stride use
 // the general kernel, where adjacent threads need not read adjacent values.
 __global__ void BinaryForwardKernelStridedAdd(float *output, const float *a,
@@ -307,7 +322,7 @@ __global__ void ChannelMulBackwardKernel(const float *x, const float *scale,
   atomicAdd(ds + col, sum);
 }
 
-cudaStream_t MulStream(const Tensor &input) {
+cudaStream_t ElementwiseStream(const Tensor &input) {
   const auto device = input.GetDevice();
   return dynamic_cast<core::cuda::CudaStream *>(
              core::GetDeviceGuardImpl(device.type())->GetStream(device))
@@ -1639,6 +1654,36 @@ std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a,
 
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
+  const bool a_fp32 = a->Dtype() == DataType::kFLOAT32;
+  if (((a_fp32 && b->Dtype() == DataType::kBFLOAT16) ||
+       (a->Dtype() == DataType::kBFLOAT16 &&
+        b->Dtype() == DataType::kFLOAT32)) &&
+      a->Dims() == b->Dims() && view_options::MixedAdd() &&
+      !ForceContiguousInputs()) {
+    const auto &high = a_fp32 ? *a : *b;
+    const auto &low = a_fp32 ? *b : *a;
+    auto output =
+        std::make_shared<Tensor>(a->Dims(), DataType::kFLOAT32, a->GetDevice());
+    const auto count = output->NumElements();
+    if (count == 0) {
+      return output;
+    }
+    auto *dst = static_cast<float *>(output->DataPtr());
+    const auto *x = static_cast<const float *>(high.DataPtr());
+    const auto *y = static_cast<const nv_bfloat16 *>(low.DataPtr());
+    const auto stream = ElementwiseStream(*a);
+    const auto threads = ChooseBlockDims(count);
+    const auto blocks = std::min<size_t>(CEIL_DIV(count, threads.x), 65535);
+    if (high.IsContiguous() && low.IsContiguous()) {
+      MixedAddKernel<<<blocks, threads, 0, stream>>>(
+          dst, x, y, count, DenseIndex{}, DenseIndex{});
+    } else {
+      MixedAddKernel<<<blocks, threads, 0, stream>>>(
+          dst, x, y, count, MakeStridedIndex(high), MakeStridedIndex(low));
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return output;
+  }
   DISPATCH(a->Dtype(), return BinaryForward(a, b, AddOp{});
            , INFINI_ALL_FLOATING_TYPES)
 }
@@ -1692,7 +1737,7 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
   if (const auto layout = BroadcastMulLayout(*a, *b)) {
     auto output =
         std::make_shared<Tensor>(a->Dims(), a->Dtype(), a->GetDevice());
-    const auto stream = MulStream(*a);
+    const auto stream = ElementwiseStream(*a);
     const auto *x = static_cast<const float *>(a->DataPtr());
     const auto *scale = static_cast<const float *>(b->DataPtr());
     auto *y = static_cast<float *>(output->DataPtr());
@@ -1728,7 +1773,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
         std::make_shared<Tensor>(a->Dims(), a->Dtype(), a->GetDevice());
     auto grad_b =
         std::make_shared<Tensor>(b->Dims(), b->Dtype(), b->GetDevice());
-    const auto stream = MulStream(*a);
+    const auto stream = ElementwiseStream(*a);
     const auto *x = static_cast<const float *>(a->DataPtr());
     const auto *scale = static_cast<const float *>(b->DataPtr());
     const auto *dy = static_cast<const float *>(grad_output->DataPtr());

@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -22,6 +23,17 @@
 using namespace infini_train;
 
 class AutogradLinearBackwardTest : public infini_train::test::InfiniTrainTest {
+ protected:
+  size_t CastCount() {
+    size_t count = 0;
+    for (const auto &entry : GetStrideFeedback()) {
+      if (entry.kernel == "Cast" && entry.operand == 0 &&
+          entry.device == GetDevice().type()) {
+        count += entry.count;
+      }
+    }
+    return count;
+  }
 };
 
 TEST_P(AutogradLinearBackwardTest, LinearBackward) {
@@ -140,6 +152,54 @@ TEST_P(AutogradLinearBackwardTest, LinearWithPaddedInputAndTransposedWeight) {
   test::ExpectTensorFloatEqual(bias->grad(), {0, 5});
 }
 
+TEST_P(AutogradLinearBackwardTest, AutocastPreservesAccumulatedWeightGradient) {
+  const auto device = GetDevice();
+  const float data[] = {0, 1, 2, 0, 3, 4};
+  auto storage = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 3},
+                                          DataType::kFLOAT32, device);
+  auto weight = storage->Narrow(1, 1, 2);
+  weight->set_requires_grad(true);
+  weight->set_sequence_parallel(true);
+  weight->set_is_expert_parallel(true);
+  auto grad =
+      std::make_shared<Tensor>(weight->Dims(), DataType::kFLOAT32, device);
+  grad->Fill(7.f);
+  weight->set_grad(grad);
+  auto compute = weight;
+  AutocastContext context{true, device.type(), DataType::kBFLOAT16};
+  const auto before = CastCount();
+  context.Autocast("Linear", compute);
+  if (view_options::StrideFeedback()) {
+    EXPECT_EQ(CastCount() - before, view_options::AutocastDataOnly() ? 1u : 2u);
+  }
+  ASSERT_EQ(compute->Dtype(), DataType::kBFLOAT16);
+  EXPECT_TRUE(compute->requires_grad());
+  EXPECT_TRUE(compute->sequence_parallel());
+  EXPECT_TRUE(compute->is_expert_parallel());
+  EXPECT_EQ(compute->grad() == nullptr, view_options::AutocastDataOnly());
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(compute->To(DataType::kFLOAT32)), {1, 2, 3, 4});
+
+  // An explicit conversion must continue to convert both data and gradients.
+  auto converted = weight->To(DataType::kBFLOAT16);
+  ASSERT_NE(converted.grad(), nullptr);
+  EXPECT_EQ(converted.grad()->Dtype(), DataType::kBFLOAT16);
+  EXPECT_EQ(weight->grad().get(), grad.get());
+  test::ExpectTensorFloatEqual(grad, {7, 7, 7, 7});
+  if (device.IsCUDA()) {
+    auto x =
+        std::make_shared<Tensor>(weight->Dims(), DataType::kFLOAT32, device);
+    x->Fill(1.f);
+    AutocastGuard guard(context);
+    auto y = std::make_shared<autograd::Linear>()->Apply({x, weight})[0];
+    auto dy = std::make_shared<Tensor>(y->Dims(), y->Dtype(), device);
+    dy->Fill(1.f);
+    y->Backward(dy);
+    EXPECT_EQ(weight->grad().get(), grad.get());
+    test::ExpectTensorFloatEqual(grad, {9, 9, 9, 9});
+  }
+}
+
 TEST_P(AutogradLinearBackwardTest, Bf16GemmsKeepFullPrecisionBiasGradient) {
   const auto device = GetDevice();
   if (!device.IsCUDA()) {
@@ -170,20 +230,10 @@ TEST_P(AutogradLinearBackwardTest, Bf16GemmsKeepFullPrecisionBiasGradient) {
                                        DataType::kFLOAT32, device);
   auto grad = base->Narrow(1, 1, 2);
   ASSERT_FALSE(grad->IsContiguous());
-  auto cast_count = [] {
-    size_t count = 0;
-    for (const auto &entry : GetStrideFeedback()) {
-      if (entry.kernel == "Cast" && entry.operand == 0 &&
-          entry.device == Device::DeviceType::kCUDA) {
-        count += entry.count;
-      }
-    }
-    return count;
-  };
-  const auto before = cast_count();
+  const auto before = CastCount();
   auto grads = fn->Backward({grad});
   if (before > 0) {
-    EXPECT_EQ(cast_count() - before,
+    EXPECT_EQ(CastCount() - before,
               view_options::ReuseLinearGradCast() ? 1u : 2u);
   }
   ASSERT_EQ(grads.size(), 3);
