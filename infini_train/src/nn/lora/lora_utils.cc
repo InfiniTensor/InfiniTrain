@@ -891,6 +891,9 @@ void SaveLoRAWeights(const std::shared_ptr<Module> &model,
     // Write tensor data (copy to CPU first if needed)
     int64_t num_elements = tensor->NumElements();
     Tensor cpu_tensor = tensor->To(Device(Device::DeviceType::kCPU, 0));
+    if (!cpu_tensor.IsContiguous()) {
+      cpu_tensor = *cpu_tensor.ContiguousCopy();
+    }
     file.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
                num_elements * sizeof(float));
   }

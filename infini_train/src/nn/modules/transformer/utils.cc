@@ -10,11 +10,87 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/tensor.h"
+
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train {
+namespace {
+
+class RotaryEmbedding : public autograd::Function {
+ public:
+  explicit RotaryEmbedding(bool interleaved)
+      : Function("RotaryEmbedding"), interleaved_(interleaved) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    return {Launch(inputs[0], inputs[1], false)};
+  }
+
+  void SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                    const std::vector<std::shared_ptr<Tensor>> &) override {
+    const auto &needs_grad = ctx_.needs_input_grad();
+    if (!needs_grad.empty() && needs_grad[0]) {
+      ctx_.SaveForBackward({inputs[1]});
+    }
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+    auto grad = grad_outputs[0];
+    if (grad->Dtype() != DataType::kFLOAT32 &&
+        grad->Dtype() != DataType::kBFLOAT16) {
+      grad = std::make_shared<Tensor>(grad->To(DataType::kFLOAT32));
+    }
+    const auto freqs = ctx_.GetSavedTensors();
+    return {Launch(grad, freqs[0], true), nullptr};
+  }
+
+ private:
+  std::shared_ptr<Tensor> Launch(const std::shared_ptr<Tensor> &input,
+                                 const std::shared_ptr<Tensor> &freqs,
+                                 bool backward) const {
+    return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {input->GetDevice().type(), "RotaryEmbedding"}, input, freqs,
+        interleaved_, backward);
+  }
+
+  const bool interleaved_;
+};
+
+bool CanFuseRotaryEmbedding(const Tensor &q, const Tensor &k,
+                            const Tensor &freqs) {
+  const auto device = q.GetDevice();
+  if (!view_options::FuseRoPE() || !device.IsCUDA() ||
+      device != k.GetDevice() || device != freqs.GetDevice() ||
+      freqs.requires_grad() || freqs.Dtype() != DataType::kFLOAT32 ||
+      !freqs.IsContiguous()) {
+    return false;
+  }
+  const auto supported_input = [](const Tensor &x) {
+    return x.Dims().size() == 4 && x.NumElements() > 0 &&
+           (x.Dtype() == DataType::kBFLOAT16 ||
+            x.Dtype() == DataType::kFLOAT32);
+  };
+  if (!supported_input(q) || !supported_input(k)) {
+    return false;
+  }
+  const auto &shape = q.Dims();
+  const auto &freq_shape = freqs.Dims();
+  return shape[1] == k.Dims()[1] && shape[3] == k.Dims()[3] &&
+         shape[3] % 2 == 0 && freq_shape.size() == 3 &&
+         freq_shape[0] == shape[1] && freq_shape[1] == shape[3] / 2 &&
+         freq_shape[2] == 2;
+}
+
+}  // namespace
+
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {
@@ -46,6 +122,13 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
+  if (CanFuseRotaryEmbedding(*xq, *xk, *freqs_cis)) {
+    auto q = std::make_shared<RotaryEmbedding>(rotary_interleaved)
+                 ->Apply({xq, freqs_cis})[0];
+    auto k = std::make_shared<RotaryEmbedding>(rotary_interleaved)
+                 ->Apply({xk, freqs_cis})[0];
+    return {q, k};
+  }
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];

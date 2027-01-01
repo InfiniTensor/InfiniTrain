@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -30,6 +32,9 @@ class FunctionCtx {
   struct SavedTensorHooks {
     SavedTensorPackHook pack;
     SavedTensorUnpackHook unpack;
+    // Internal hooks may opt in when they only manage saved activations and do
+    // not retain or observe gradients outside the engine's queues.
+    bool allow_leaf_gradient_transfer = false;
   };
 
   class SavedTensorHooksGuard {
@@ -62,6 +67,9 @@ class FunctionCtx {
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
+    bool allow_leaf_gradient_transfer = false;
+    std::shared_ptr<std::atomic<uint64_t>> version;
+    uint64_t saved_version = 0;
   };
 
   friend class Function;
@@ -111,8 +119,6 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
-  void IncreaseDependenciesNumber();
-
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPostHook(
@@ -128,11 +134,11 @@ class Function : public std::enable_shared_from_this<Function> {
   FunctionCtx ctx_;
 
  private:
+  struct BackwardState;
+  void ReceiveGradient(BackwardState &state, std::shared_ptr<Tensor> gradient,
+                       int output_idx);
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
-  int dependencies_number_ = 0;
-  int dependencies_reached_ = 0;
-  int grad_outputs_reached_ = 0;
-  std::vector<std::shared_ptr<Tensor>> grad_outputs_;
+  size_t num_outputs_ = 1;
   const std::string type_ = kUndefinedType;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;

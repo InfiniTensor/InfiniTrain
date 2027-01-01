@@ -336,6 +336,10 @@ std::vector<std::shared_ptr<Tensor>> Checkpoint(
   frame->autocast_context = GetCurrentAutocastContext();
 
   autograd::FunctionCtx::SavedTensorHooks placeholder_hooks;
+  // These hooks save and restore activations. Recompute executes under no-grad,
+  // and the backward engine still checks ownership when transferring a
+  // gradient.
+  placeholder_hooks.allow_leaf_gradient_transfer = true;
   placeholder_hooks.pack =
       [frame](const std::shared_ptr<Tensor> &tensor) -> std::shared_ptr<void> {
     auto holder = std::make_shared<SavedTensorHolder>();

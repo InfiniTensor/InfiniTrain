@@ -12,6 +12,44 @@
 
 namespace infini_train::autograd::comm {
 
+void OutputGradients::Record(
+    const std::vector<std::shared_ptr<Tensor>> &outputs) {
+  outputs_.clear();
+  outputs_.reserve(outputs.size());
+  for (const auto &tensor : outputs) {
+    outputs_.push_back({tensor->Dims(), tensor->Dtype(), tensor->GetDevice()});
+  }
+}
+
+std::vector<std::shared_ptr<Tensor>> OutputGradients::Materialize(
+    const std::vector<std::shared_ptr<Tensor>> &gradients,
+    size_t tensors_per_rank) const {
+  CHECK_EQ(gradients.size(), outputs_.size());
+  CHECK_GT(tensors_per_rank, 0);
+  CHECK_LE(tensors_per_rank, gradients.size());
+  CHECK_EQ(gradients.size() % tensors_per_rank, 0);
+  auto result = gradients;
+  // Rank-major order. Match the live gradient of each collective, which
+  // may have been promoted to FP32 even for a BF16 forward output.
+  for (size_t i = 0; i < tensors_per_rank; ++i) {
+    auto dtype = outputs_[i].dtype;
+    for (size_t j = i; j < gradients.size(); j += tensors_per_rank) {
+      if (gradients[j]) {
+        dtype = gradients[j]->Dtype();
+        break;
+      }
+    }
+    for (size_t j = i; j < result.size(); j += tensors_per_rank) {
+      if (!result[j]) {
+        const auto &output = outputs_[j];
+        result[j] = std::make_shared<Tensor>(output.dims, dtype, output.device);
+        result[j]->Fill(0.0f);
+      }
+    }
+  }
+  return result;
+}
+
 AllGather::AllGather(const nn::parallel::ProcessGroup *pg)
     : autograd::Function(kType), pg_(pg) {
   CHECK_NOTNULL(pg_);
@@ -108,11 +146,13 @@ void Scatter::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   input_device_ = input_tensors[0]->GetDevice();
+  output_gradients_.Record(output_tensors);
 }
 
 std::vector<std::shared_ptr<Tensor>> Scatter::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<Gather>(input_device_, dim_)->Apply(grad_outputs);
+  return std::make_shared<Gather>(input_device_, dim_, pg_)
+      ->Apply(output_gradients_.Materialize(grad_outputs, 1));
 }
 
 Gather::Gather(Device target_device, int64_t dim,
@@ -149,6 +189,7 @@ std::vector<std::shared_ptr<Tensor>> Gather::Forward(
 void Gather::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  input_gpus_.clear();
   for (const auto &tensor : input_tensors) {
     input_gpus_.push_back(tensor->GetDevice());
   }
@@ -157,8 +198,7 @@ void Gather::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Gather::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   // TODO(dcj): do squeeze here if unsqueezed_scalar_ is true
-  return std::make_shared<Scatter>(std::vector<Device>{input_gpus_}, dim_)
-      ->Apply(grad_outputs);
+  return std::make_shared<Scatter>(input_gpus_, dim_, pg_)->Apply(grad_outputs);
 }
 
 Broadcast::Broadcast(const std::vector<Device> &target_gpus,
@@ -193,12 +233,13 @@ void Broadcast::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   num_inputs_ = input_tensors.size();
+  output_gradients_.Record(output_tensors);
 }
 
 std::vector<std::shared_ptr<Tensor>> Broadcast::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<ReduceAddCoalesced>(input_device_, num_inputs_)
-      ->Apply(grad_outputs);
+  return std::make_shared<ReduceAddCoalesced>(input_device_, num_inputs_, pg_)
+      ->Apply(output_gradients_.Materialize(grad_outputs, num_inputs_));
 }
 
 ReduceAddCoalesced::ReduceAddCoalesced(
@@ -230,6 +271,8 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Forward(
 void ReduceAddCoalesced::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  output_gradients_.Record(output_tensors);
+  target_gpus_.clear();
   for (const auto &tensor : input_tensors) {
     target_gpus_.push_back(tensor->GetDevice());
   }
@@ -237,6 +280,7 @@ void ReduceAddCoalesced::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<Broadcast>(target_gpus_)->Apply(grad_outputs);
+  return std::make_shared<Broadcast>(target_gpus_, pg_)
+      ->Apply(output_gradients_.Materialize(grad_outputs, num_inputs_));
 }
 }  // namespace infini_train::autograd::comm

@@ -4,9 +4,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::autograd {
 namespace linear {
@@ -97,14 +100,27 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
-  if (need_grad_input) {
-    grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
-                              in_features_, out_features_, input_dims_);
-  }
-  if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
-                                         in_features_, out_features_);
+  // Both CUDA GEMMs round the same dY to BF16. Keep one cast alive
+  // across the two reads, but reduce the bias from the original dY.
+  {
+    auto gemm_grad = grad_output;
+    if (view_options::ReuseLinearGradCast() && need_grad_input &&
+        need_grad_weight && grad_output->GetDevice().IsCUDA() &&
+        grad_output->Dtype() == DataType::kFLOAT32 &&
+        input->Dtype() == DataType::kBFLOAT16 &&
+        weight->Dtype() == DataType::kBFLOAT16) {
+      gemm_grad =
+          std::make_shared<Tensor>(grad_output->To(DataType::kBFLOAT16));
+    }
+    if (need_grad_input) {
+      grad_input =
+          linear::BackwardInput(weight, gemm_grad, /*transpose=*/true,
+                                in_features_, out_features_, input_dims_);
+    }
+    if (need_grad_weight) {
+      grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
+                                           in_features_, out_features_);
+    }
   }
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);

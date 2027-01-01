@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cstddef>
+
 #include <cub/cub.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -9,6 +12,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_layout.h"
+#include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -54,6 +59,41 @@ template <typename T>
 struct IdentityFinalize {
   __device__ __forceinline__ T operator()(T val, int64_t) const { return val; }
 };
+
+// Small reductions assign adjacent output elements to adjacent threads.
+// Long reductions share one output per block, with no atomic accumulation.
+constexpr int kExpandThreads = 256;
+
+template <bool BlockPerOutput>
+__global__ void ExpandBackwardKernel(const float *input, float *output,
+                                     size_t count, size_t terms,
+                                     StridedIndex kept, StridedIndex reduced) {
+  const size_t start =
+      BlockPerOutput
+          ? blockIdx.x
+          : static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t step =
+      BlockPerOutput ? gridDim.x : static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = start; i < count; i += step) {
+    const auto *base = input + kept.Offset(i);
+    float sum = 0.f;
+    for (size_t j = BlockPerOutput ? threadIdx.x : 0; j < terms;
+         j += BlockPerOutput ? blockDim.x : 1) {
+      sum += base[reduced.Offset(j)];
+    }
+    if constexpr (BlockPerOutput) {
+      using Reduce = cub::BlockReduce<float, kExpandThreads>;
+      __shared__ typename Reduce::TempStorage storage;
+      const float total = Reduce(storage).Sum(sum);
+      if (threadIdx.x == 0) {
+        output[i] = total;
+      }
+      __syncthreads();
+    } else {
+      output[i] = sum;
+    }
+  }
+}
 
 // Generic reduction kernel
 template <typename T, typename ReduceFunc, typename FinalizeOp, int BLOCK_SIZE>
@@ -121,6 +161,37 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
   }
 }
 }  // namespace
+
+std::shared_ptr<Tensor> ExpandBackward(const std::shared_ptr<Tensor> &gradient,
+                                       const std::vector<int64_t> &dims) {
+  CHECK(gradient->Dtype() == DataType::kFLOAT32);
+  StridedIndex kept, reduced;
+  CHECK(SplitExpandAxes(*gradient, dims, kept, reduced));
+  const auto device = gradient->GetDevice();
+  auto output = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
+  const auto count = output->NumElements();
+  const auto terms = gradient->NumElements() / count;
+  auto stream = dynamic_cast<core::cuda::CudaStream *>(
+                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                    ->cuda_stream();
+  const auto *src = static_cast<const float *>(gradient->DataPtr());
+  auto *dst = static_cast<float *>(output->DataPtr());
+  if (terms <= 32) {
+    const auto blocks =
+        std::min<size_t>(CEIL_DIV(count, kExpandThreads), 65535);
+    ExpandBackwardKernel<false><<<blocks, kExpandThreads, 0, stream>>>(
+        src, dst, count, terms, kept, reduced);
+  } else {
+    const auto blocks = std::min<size_t>(count, 65535);
+    ExpandBackwardKernel<true><<<blocks, kExpandThreads, 0, stream>>>(
+        src, dst, count, terms, kept, reduced);
+  }
+  CUDA_CHECK(cudaGetLastError());
+  return output;
+}
+
+REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, ExpandBackward,
+                            ExpandBackward, OperandLayout::kIndexed)
 
 // Common forward implementation for reduce ops
 template <typename ReduceFunc, template <typename> class FinalizeOp>

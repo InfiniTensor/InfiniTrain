@@ -10,7 +10,6 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
-#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -26,17 +25,8 @@ void CopyGradToBucket(const std::shared_ptr<Tensor> &grad,
                       size_t dst_elem_offset) {
   CHECK(grad && flat);
   const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
-  const size_t bytes = grad->NumElements() * element_size_in_bytes;
-  char *dst = static_cast<char *>(flat->DataPtr()) +
-              dst_elem_offset * element_size_in_bytes;
-  const void *src = grad->DataPtr();
-
-  auto dev = grad->GetDevice();
-
-  core::DeviceGuard guard(dev);
-  auto impl = core::GetDeviceGuardImpl(dev.type());
-  impl->MemcpyAsync(dst, src, bytes, core::MemcpyKind::kD2D,
-                    impl->GetStream(dev));
+  Tensor dst(*flat, dst_elem_offset * element_size_in_bytes, grad->Dims());
+  dst.CopyFrom(*grad);
 }
 
 void CopyBucketToGrad(const std::shared_ptr<Tensor> &flat,
@@ -44,17 +34,8 @@ void CopyBucketToGrad(const std::shared_ptr<Tensor> &flat,
                       size_t src_elem_offset) {
   CHECK(grad && flat);
   const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
-  const size_t bytes = grad->NumElements() * element_size_in_bytes;
-  const char *src = static_cast<const char *>(flat->DataPtr()) +
-                    src_elem_offset * element_size_in_bytes;
-  void *dst = grad->DataPtr();
-
-  auto dev = grad->GetDevice();
-
-  core::DeviceGuard guard(dev);
-  auto impl = core::GetDeviceGuardImpl(dev.type());
-  impl->MemcpyAsync(dst, src, bytes, core::MemcpyKind::kD2D,
-                    impl->GetStream(dev));
+  Tensor src(*flat, src_elem_offset * element_size_in_bytes, grad->Dims());
+  grad->CopyFrom(src);
 }
 
 std::shared_ptr<Tensor> MakeGradView(const std::shared_ptr<Tensor> &contents,

@@ -37,7 +37,7 @@ void AllReducePostAccumulateHook::operator()(
     return;
   }
   if (gradient_scaling_factor_ != 1.f) {
-    auto kernel = Dispatcher::Instance().GetKernel(
+    const auto &kernel = Dispatcher::Instance().GetKernel(
         {tensor->GetDevice().type(), "AccumulateGrad"});
     kernel.Call<void>(tensor, gradient_scaling_factor_ - 1.f, tensor);
   }

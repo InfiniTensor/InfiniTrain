@@ -146,6 +146,28 @@ TEST(ShardedStateDictTest, ParentAndRealModuleNamesRemainInBothNamespaces) {
 
 class CheckpointSerializationTest : public test::InfiniTrainTest {};
 
+TEST(CheckpointStateDictTest, StoresCpuViewsInLogicalOrder) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / "test_ckpt_cpu_views";
+  std::filesystem::create_directories(dir);
+  const auto path = dir / checkpoint::kModelCheckpointFilename;
+  const float values[] = {1, 2, 3, 4, 5, 6};
+  auto matrix = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 3},
+                                         DataType::kFLOAT32);
+  auto transposed = matrix->Transpose(0, 1);
+  auto expanded = matrix->Narrow(0, 0, 1)->Expand({4, 3});
+  Checkpoint::SaveStateDictFile(
+      path, {{"transposed", transposed}, {"expanded", expanded}});
+  const auto loaded = Checkpoint::LoadStateDictFile(path);
+  std::filesystem::remove_all(dir);
+
+  EXPECT_EQ(loaded.at("transposed")->Dims(), transposed->Dims());
+  EXPECT_EQ(loaded.at("expanded")->Dims(), expanded->Dims());
+  test::ExpectTensorFloatEqual(loaded.at("transposed"), {1, 4, 2, 5, 3, 6});
+  test::ExpectTensorFloatEqual(loaded.at("expanded"),
+                               {1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3});
+}
+
 TEST(ShardedStateDictTest, RejectsDuplicateKeysWhenMerging) {
   ShardedStateDict destination;
   destination.tensors["weight"] = {.key = "weight"};

@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -17,6 +18,11 @@
 #include "infini_train/include/scalar.h"
 
 namespace infini_train {
+namespace core {
+class Stream;
+class TensorAccessGuard;
+}  // namespace core
+
 namespace autograd {
 class Function;
 class AccumulateGrad;
@@ -48,11 +54,30 @@ class TensorBuffer {
 
   Device GetDevice() const;
   size_t Size() const;
+  const std::shared_ptr<std::atomic<uint64_t>> &Version() const;
+  void MarkModified(size_t offset, size_t bytes);
+  void RecordStream(core::Stream *stream);
 
  private:
+  friend class Tensor;
+  friend class core::TensorAccessGuard;
+  struct ParameterVersion {
+    size_t begin;
+    size_t end;
+    std::atomic<uint64_t> counter{0};
+  };
+  std::shared_ptr<ParameterVersion> RegisterParameterVersion(size_t offset,
+                                                             size_t bytes);
+
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
+  std::shared_ptr<std::atomic<uint64_t>> version_;
+  struct ParameterVersions;
+  std::atomic<ParameterVersions *> parameter_versions_ptr_{nullptr};
+  std::unique_ptr<ParameterVersions> parameter_versions_;
+  struct StreamUses;
+  std::unique_ptr<StreamUses> stream_uses_;
 };
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
@@ -65,8 +90,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       : Tensor(dims, dtype, Device()) {}
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
+  Tensor(const Tensor &tensor, size_t offset_bytes,
+         const std::vector<int64_t> &dims, const std::vector<int64_t> &strides);
 
-  void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
+  void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false,
+               bool track_parameter_version = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
          Device device);
@@ -81,6 +109,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  size_t StorageOffset() const;
+  size_t StorageSpanBytes() const;
+  size_t LogicalOffset(size_t index) const;
+  const TensorBuffer *StorageIdentity() const;
+  bool SharesStorage(const Tensor &other) const;
+  bool MayOverlap(const Tensor &other) const;
+  bool IsNonOverlapping() const;
+  std::shared_ptr<std::atomic<uint64_t>> Version() const;
+  void MarkModified();
+  void RecordStream(core::Stream *stream) const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -97,6 +136,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   Eigen::Map<Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>
   EigenVector();
 
+  // A CPU-to-CUDA transfer may leave work queued on the selected CUDA stream.
+  // The host source can be released on return. Transfers to CPU return readable
+  // data.
   // TODO(dcj): return shared_ptr<Tensor> instead of Tensor later
   Tensor To(Device device);
   Tensor To(DataType dtype);
@@ -139,10 +181,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Min(int64_t dim, bool keep_dim = false);
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
-  std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Split(int64_t split_size,
+                                             int64_t dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Split(const std::vector<int64_t> &sizes,
+                                             int64_t dim = 0,
+                                             bool fuse_backward = false);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);
@@ -152,11 +201,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
+  std::shared_ptr<Tensor> ContiguousCopy() const;
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -168,6 +216,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       std::optional<std::mt19937> generator = std::nullopt);
 
   std::shared_ptr<Tensor> Matmul(const std::shared_ptr<Tensor> &other);
+  std::shared_ptr<Tensor> Bmm(const std::shared_ptr<Tensor> &other);
   std::shared_ptr<Tensor> Outer(const std::shared_ptr<Tensor> &other);
   std::shared_ptr<Tensor> MaskedFill(const std::shared_ptr<Tensor> &mask,
                                      float value);
@@ -243,17 +292,27 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class autograd::AccumulateGrad;
+  friend class autograd::Function;
+  friend class core::TensorAccessGuard;
+
+  bool CanReuseAsCudaGradient() const;
+
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
+  std::shared_ptr<TensorBuffer::ParameterVersion> parameter_version_;
   size_t num_elements_ = 0;
   DataType dtype_;
+  bool is_view_ = false;
 
   // autograd related
  public:
   std::shared_ptr<Tensor> RequiresGrad();
 
   std::shared_ptr<Tensor> grad() const;
+  // An installed gradient buffer must be contiguous for in-place accumulation.
   void set_grad(const std::shared_ptr<Tensor> &grad);
 
   bool requires_grad() const;

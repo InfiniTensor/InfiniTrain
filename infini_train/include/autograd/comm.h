@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <memory>
@@ -14,6 +15,7 @@ enum class ReduceOpType : int8_t;
 
 namespace infini_train {
 
+enum class DataType : int8_t;
 class Tensor;
 
 namespace nn::parallel {
@@ -22,6 +24,24 @@ class ProcessGroup;
 }  // namespace infini_train
 
 namespace infini_train::autograd::comm {
+// Communication needs one payload per output even when only some outputs
+// contributed to the loss. Keep metadata without retaining the activations.
+class OutputGradients {
+ public:
+  void Record(const std::vector<std::shared_ptr<Tensor>> &outputs);
+  std::vector<std::shared_ptr<Tensor>> Materialize(
+      const std::vector<std::shared_ptr<Tensor>> &gradients,
+      size_t tensors_per_rank) const;
+
+ private:
+  struct Metadata {
+    std::vector<int64_t> dims;
+    DataType dtype;
+    Device device;
+  };
+  std::vector<Metadata> outputs_;
+};
+
 class AllGather : public autograd::Function {
  public:
   static constexpr char kType[] = "AllGatherFunction";
@@ -91,6 +111,7 @@ class Scatter : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  OutputGradients output_gradients_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
   Device input_device_;
@@ -141,6 +162,7 @@ class Broadcast : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  OutputGradients output_gradients_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
   int64_t num_inputs_ = 0;
@@ -166,6 +188,7 @@ class ReduceAddCoalesced : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  OutputGradients output_gradients_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   Device destination_;
   std::vector<Device> target_gpus_;
