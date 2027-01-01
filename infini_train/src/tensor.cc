@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -244,6 +245,18 @@ std::shared_ptr<Tensor> Tensor::Detach() const {
 void Tensor::Fill(Scalar value) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
+  if (device.IsPrivateUse1() && !IsContiguous()) {
+    if (NumElements() == 0) {
+      return;
+    }
+    auto dense = std::make_shared<Tensor>(Dims(), Dtype(), device);
+    dense->Fill(value);
+    CopyFrom(*dense);
+    feedback::StrideFeedback::Instance().Record(
+        "Fill", feedback::StrideSupport::kFallbackMaterialize,
+        "external fill needs a dense destination");
+    return;
+  }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
 }
@@ -350,9 +363,28 @@ Tensor Tensor::To(DataType dtype) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
-  auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
+  // Keep the dense external Cast for providers that do not advertise
+  // the corresponding row or column implementation.
+  auto &dispatcher = Dispatcher::Instance();
+  const char *op = nullptr;
+  if (device.IsPrivateUse1() && dims_.size() == 4 && NumElements() > 0 &&
+      !IsContiguous() &&
+      ((dtype_ == DataType::kFLOAT32 && dtype == DataType::kBFLOAT16) ||
+       (dtype_ == DataType::kBFLOAT16 && dtype == DataType::kFLOAT32)) &&
+      std::getenv("INFINI_TRAIN_DISABLE_STRIDED_CAST") == nullptr) {
+    if (strides_[3] == 1) {
+      op = "StridedCastRows";
+    } else if (strides_[2] == 1 &&
+               std::getenv("INFINI_TRAIN_DISABLE_CAST_TILE") == nullptr) {
+      op = "StridedCastTile";
+    }
+  }
   auto new_tensor =
-      *kernel.Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype);
+      *(op != nullptr && dispatcher.HasKernel({device.type(), op})
+            ? dispatcher.GetKernel({device.type(), op})
+                  .Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype)
+            : dispatcher.Call<std::shared_ptr<Tensor>>(
+                  {device.type(), "Cast"}, shared_from_this(), dtype));
 
   if (grad_) {
     new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(dtype));
@@ -363,6 +395,154 @@ Tensor Tensor::To(DataType dtype) {
   new_tensor.is_expert_parallel_ = is_expert_parallel_;
   return new_tensor;
 }
+
+namespace {
+// Copy maximal shared contiguous runs. Used only for irregular layouts or
+// writes into a view. Never touch holes or unrelated aliases of the storage.
+void CopyRuns(const Tensor &src, Tensor &dst) {
+  const auto device = dst.GetDevice();
+  core::DeviceGuard guard(device);
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  auto *stream = impl->GetStream(device);
+  const auto &shape = src.Dims();
+  auto rank = shape.size();
+  int64_t run = 1;
+  while (rank > 0) {
+    const auto i = rank - 1;
+    if (shape[i] > 1 && (src.Strides()[i] != run || dst.Strides()[i] != run)) {
+      break;
+    }
+    run *= shape[i];
+    --rank;
+  }
+  const auto bytes = src.ItemSize();
+  for (size_t start = 0; start < src.NumElements(); start += run) {
+    auto index = start / run;
+    int64_t in = 0;
+    int64_t out = 0;
+    for (size_t i = rank; i-- > 0;) {
+      auto coord = index % shape[i];
+      index /= shape[i];
+      in += coord * src.Strides()[i];
+      out += coord * dst.Strides()[i];
+    }
+    impl->MemcpyAsync(static_cast<uint8_t *>(dst.DataPtr()) + out * bytes,
+                      static_cast<const uint8_t *>(src.DataPtr()) + in * bytes,
+                      run * bytes, core::MemcpyKind::kD2D, stream);
+  }
+}
+
+// Recreate the physical axis order of a rectangular view, slice out any
+// padding, then use existing device kernels to restore logical order. No
+// host staging or dependency on a vendor SDK is required.
+std::shared_ptr<Tensor> PackExternal(const Tensor &src, const char *op) {
+  auto &dispatcher = Dispatcher::Instance();
+  const auto device = src.GetDevice();
+  core::DeviceGuard guard(device);
+  const auto type = device.type();
+  const auto &dims = src.Dims();
+  const auto &strides = src.Strides();
+  std::vector<int64_t> order;
+  auto shape = dims;
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (strides[i] == 0) {
+      shape[i] = 1;
+    } else if (dims[i] > 1) {
+      order.push_back(i);
+    }
+  }
+  if (order.size() > 8) {
+    return nullptr;
+  }
+  const auto logical = order;
+  std::sort(order.begin(), order.end(),
+            [&](auto a, auto b) { return strides[a] > strides[b]; });
+  std::vector<int64_t> physical;
+  std::vector<int64_t> pitch;
+  for (auto axis : order) {
+    physical.push_back(dims[axis]);
+    pitch.push_back(strides[axis]);
+  }
+  auto &stats = feedback::StrideFeedback::Instance();
+  std::shared_ptr<Tensor> packed;
+  auto note = [&](const char *reason) {
+    if (packed) {
+      stats.RecordCopy(op, *packed, reason);
+    }
+    stats.RecordDecision(op, reason);
+  };
+  if (!Tensor::IsContiguousLayout(physical, pitch)) {
+    if (!dispatcher.HasKernel({type, "SliceForward"})) {
+      return nullptr;
+    }
+    // A step on the innermost axis is a slice of a trailing unit axis.
+    auto ends = physical;
+    if (pitch.back() != 1) {
+      pitch.push_back(1);
+      ends.push_back(1);
+    }
+    auto parent = ends;
+    for (size_t i = 1; i < pitch.size(); ++i) {
+      if (pitch[i - 1] % pitch[i] != 0) {
+        return nullptr;
+      }
+      parent[i] = pitch[i - 1] / pitch[i];
+    }
+    const int64_t capacity = src.StorageSizeInBytes() / src.ItemSize();
+    if (parent[0] > capacity / pitch[0]) {
+      return nullptr;
+    }
+    const int64_t base =
+        std::min(src.StorageOffset(), capacity - parent[0] * pitch[0]);
+    auto offset = src.StorageOffset() - base;
+    std::vector<int64_t> starts(pitch.size());
+    for (size_t i = 0; i < pitch.size(); ++i) {
+      starts[i] = offset / pitch[i];
+      offset %= pitch[i];
+      ends[i] += starts[i];
+      if (ends[i] > parent[i]) {
+        return nullptr;
+      }
+    }
+    auto input = std::make_shared<Tensor>(src, parent, pitch, base);
+    note("external slice");
+    auto sliced = dispatcher.Call<std::shared_ptr<Tensor>>(
+        {type, "SliceForward"}, input, starts, ends,
+        std::vector<int64_t>(pitch.size(), 1));
+    packed = std::make_shared<Tensor>(*sliced, 0, physical);
+  }
+  for (size_t i = 0; i < order.size(); ++i) {
+    if (order[i] == logical[i]) {
+      continue;
+    }
+    if (!dispatcher.HasKernel({type, "TransposeForward"})) {
+      return nullptr;
+    }
+    auto j =
+        std::find(order.begin() + i, order.end(), logical[i]) - order.begin();
+    std::swap(order[i], order[j]);
+    note("external transpose");
+    auto input = packed ? packed : std::make_shared<Tensor>(src, 0, physical);
+    packed = dispatcher.Call<std::shared_ptr<Tensor>>(
+        {type, "TransposeForward"}, input, static_cast<int64_t>(i),
+        static_cast<int64_t>(j));
+  }
+  auto dense = std::make_shared<Tensor>(packed ? *packed : src, 0, shape);
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] != shape[i]) {
+      if (!dispatcher.HasKernel({type, "RepeatInterleaveForward"})) {
+        return nullptr;
+      }
+      note("external broadcast");
+      dense = dispatcher.Call<std::shared_ptr<Tensor>>(
+          {type, "RepeatInterleaveForward"}, dense, dims[i],
+          static_cast<int64_t>(i));
+      packed = dense;
+    }
+  }
+  return packed ? dense : nullptr;
+}
+}  // namespace
 
 void Tensor::CopyFrom(const Tensor &src) {
   CHECK(Dtype() == src.Dtype())
@@ -376,6 +556,24 @@ void Tensor::CopyFrom(const Tensor &src) {
   const Device dst_dev = GetDevice();
   const Device src_dev = src.GetDevice();
 
+  if (nbytes == 0) {
+    return;
+  }
+  if (dst_dev != src_dev && (!IsContiguous() || !src.IsContiguous())) {
+    CopyFrom(src.Detach()->To(dst_dev));
+    return;
+  }
+  if (dst_dev.IsPrivateUse1() && (!IsContiguous() || !src.IsContiguous()) &&
+      !Dispatcher::Instance().HasKernel({dst_dev.type(), "StridedCopy"})) {
+    if (!src.IsContiguous() || buffer_ == src.buffer_) {
+      CopyFrom(*src.CopiedContiguous("CopyFrom", "snapshot external source"));
+      return;
+    }
+    CopyRuns(src, *this);
+    feedback::StrideFeedback::Instance().RecordCopy(
+        "CopyFrom", src, "external strided destination");
+    return;
+  }
   if (!IsContiguous() || !src.IsContiguous()) {
     // 任一侧非连续：StridedCopy 两侧各按自己的 strides 搬运，无需中间副本。
     auto kernel =
@@ -711,6 +909,18 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
 
 std::shared_ptr<Tensor> Tensor::CopiedContiguous(const char *op_name,
                                                  const char *reason) const {
+  if (NumElements() && !IsContiguous() && GetDevice().IsPrivateUse1() &&
+      !Dispatcher::Instance().HasKernel({GetDevice().type(), "StridedCopy"})) {
+    auto packed = PackExternal(*this, op_name);
+    auto &stats = feedback::StrideFeedback::Instance();
+    if (!packed) {
+      packed = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
+      stats.RecordDecision(op_name, "external contiguous runs");
+      CopyRuns(*this, *packed);
+    }
+    stats.RecordCopy(op_name, *this, reason);
+    return packed;
+  }
   auto out = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
   if (NumElements() == 0) {
     return out;

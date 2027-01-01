@@ -98,7 +98,7 @@ __device__ __forceinline__ T Sin(const T &x) {
   } else if constexpr (std::is_same_v<T, float>) {
     return __sinf(x);
   } else {
-    return std::sin(x);
+    return static_cast<T>(::sin(static_cast<double>(x)));
   }
 }
 
@@ -111,18 +111,23 @@ __device__ __forceinline__ T Cos(const T &x) {
   } else if constexpr (std::is_same_v<T, float>) {
     return __cosf(x);
   } else {
-    return std::cos(x);
+    return static_cast<T>(::cos(static_cast<double>(x)));
   }
 }
 
 template <typename T>
 __device__ __forceinline__ T Tanh(const T &x) {
   if constexpr (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, half>) {
-    return htanh(x);
+    if constexpr (requires { htanh(x); }) {
+      return htanh(x);
+    } else {
+      // Older CUDA headers only expose the float overload.
+      return Cast<T>(tanhf(Cast<float>(x)));
+    }
   } else if constexpr (std::is_same_v<T, float>) {
     return tanhf(x);
   } else {
-    return std::tanh(x);
+    return static_cast<T>(::tanh(static_cast<double>(x)));
   }
 }
 
@@ -154,7 +159,7 @@ __device__ __forceinline__ T Rsqrt(const T &x) {
   } else if constexpr (std::is_same_v<T, float>) {
     return rsqrtf(x);
   } else {
-    return T(1) / std::sqrt(T(x));
+    return static_cast<T>(1.0 / ::sqrt(static_cast<double>(x)));
   }
 }
 
@@ -165,7 +170,7 @@ __device__ __forceinline__ T Exp(const T &x) {
   } else if constexpr (std::is_same_v<T, float>) {
     return __expf(x);
   } else {
-    return std::exp(x);
+    return static_cast<T>(::exp(static_cast<double>(x)));
   }
 }
 
@@ -178,7 +183,7 @@ __device__ __forceinline__ T Log(const T &x) {
   } else if constexpr (std::is_same_v<T, float>) {
     return __logf(x);
   } else {
-    return std::log(x);
+    return static_cast<T>(::log(static_cast<double>(x)));
   }
 }
 
@@ -226,7 +231,7 @@ __device__ __forceinline__ T Sigmoid(const T &x) {
                        std::is_same_v<T, half>) {
     return __hdiv(T(1), T(1) + hexp(-x));
   } else {
-    return T(1) / (T(1) + std::exp(-x));
+    return static_cast<T>(1.0 / (1.0 + ::exp(-static_cast<double>(x))));
   }
 }
 

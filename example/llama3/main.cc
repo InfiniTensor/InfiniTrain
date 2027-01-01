@@ -32,6 +32,10 @@
 #include INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_HEADER
 #endif
 
+#ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS
+#include "infini_train/include/feedback.h"
+#endif
+
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/checkpoint/checkpoint_manager.h"
@@ -857,6 +861,7 @@ int main(int argc, char *argv[]) {
   if (INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS &&
       Device::ParseType(FLAGS_device).value() ==
           Device::DeviceType::kPrivateUse1) {
+    feedback::StrideFeedback::DumpReportIfEnabled();
     std::_Exit(0);
   }
 #endif

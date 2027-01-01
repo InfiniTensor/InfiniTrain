@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -7,9 +8,11 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/no_op.h"
@@ -20,6 +23,7 @@
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -764,6 +768,116 @@ TEST_P(AutogradBackwardTest, MulBackward) {
   grad->Fill(1.0f);
   auto grad_inputs = mul_fn->Backward({grad});
   EXPECT_EQ(grad_inputs.size(), 2);
+}
+
+namespace {
+// Model two consumers computing their derivatives in different precisions.
+class MixedEdges final : public autograd::Function {
+ public:
+  using Tensors = std::vector<std::shared_ptr<Tensor>>;
+
+  explicit MixedEdges(bool low_first)
+      : Function("MixedEdges", GradPolicy::kStrided), low_first_(low_first) {}
+
+  Tensors Forward(const Tensors &inputs) override {
+    auto a = std::make_shared<Tensor>(inputs[0]->To(DataType::kFLOAT32));
+    auto b = std::make_shared<Tensor>(inputs[1]->To(DataType::kFLOAT32));
+    return {a + b};
+  }
+
+  Tensors Backward(const Tensors &grads) override {
+    auto low = std::make_shared<Tensor>(grads[0]->To(DataType::kBFLOAT16));
+    return low_first_ ? Tensors{low, grads[0]} : Tensors{grads[0], low};
+  }
+
+ private:
+  bool low_first_;
+};
+}  // namespace
+
+TEST_P(AutogradBackwardTest, MixedGradientsJoinBeforeLeafCast) {
+  // 1 + 1/512 rounds to 1 in BF16. Premature narrowing loses the residual.
+  const std::vector<float> data{99, 1.001953125f, 98, -2, 97, 96, 3, 95, 4, 94};
+  auto raw = std::make_shared<Tensor>(data.data(), std::vector<int64_t>{2, 5},
+                                      DataType::kFLOAT32, GetDevice());
+  auto seed = raw->Slice(1, 1, 5, 2);
+  ASSERT_FALSE(seed->IsContiguous());
+  ASSERT_EQ(seed->StorageOffset(), 1);
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    for (bool transpose : {false, true}) {
+      for (bool low_first : {false, true}) {
+        auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 2}, dtype,
+                                          GetDevice(), true);
+        x->Fill(1.0f);
+        auto branch = transpose ? x->Transpose(0, 1) : x;
+        auto op = std::make_shared<MixedEdges>(low_first);
+        op->Apply({branch, branch})[0]->Backward(seed);
+        ASSERT_NE(x->grad(), nullptr);
+        EXPECT_EQ(x->grad()->Dtype(), dtype);
+        const float first = dtype == DataType::kFLOAT32 ? 2.001953125f : 2.0f;
+        test::ExpectTensorFloatEqual(
+            std::make_shared<Tensor>(x->grad()->To(DataType::kFLOAT32)),
+            transpose ? std::vector<float>{first, 6, -4, 8}
+                      : std::vector<float>{first, -4, 6, 8});
+        test::ExpectTensorFloatEqual(raw, data);
+      }
+    }
+  }
+}
+
+TEST_P(AutogradBackwardTest, MixedSplitGradientsPreserveUnusedPiece) {
+  for (bool low_first : {false, true}) {
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 6},
+                                      DataType::kFLOAT32, GetDevice(), true);
+    x->Fill(1.0f);
+    auto parts = x->Split(2, -1);
+    auto seed = std::make_shared<Tensor>(parts[0]->Dims(), DataType::kFLOAT32,
+                                         GetDevice());
+    seed->Fill(1.001953125f);
+    auto op = std::make_shared<MixedEdges>(low_first);
+    op->Apply({parts[0], parts[2]})[0]->Backward(seed);
+    const float a = low_first ? 1.0f : 1.001953125f;
+    const float b = low_first ? 1.001953125f : 1.0f;
+    test::ExpectTensorFloatEqual(x->grad(), {a, a, 0, 0, b, b});
+  }
+}
+
+TEST_P(AutogradBackwardTest, BFloat16LeafAccumulatesOverwritesAndUpdates) {
+  struct CheckHook final : autograd::PreAccumulateGradHook {
+    void operator()(const std::shared_ptr<Tensor> &grad) override {
+      EXPECT_EQ(grad->Dtype(), DataType::kBFLOAT16);
+      EXPECT_TRUE(grad->IsContiguous());
+      ++calls;
+    }
+    int calls = 0;
+  };
+  const std::vector<int64_t> shape{3};
+  const float values[] = {1, -2, 4};
+  auto seed =
+      std::make_shared<Tensor>(values, shape, DataType::kFLOAT32, GetDevice());
+  auto x =
+      std::make_shared<Tensor>(shape, DataType::kBFLOAT16, GetDevice(), true);
+  x->Fill(1.0f);
+  auto hook = std::make_shared<CheckHook>();
+  x->RegisterPreAccumulateGradHook(hook);
+  auto as_float = [](const std::shared_ptr<Tensor> &t) {
+    return std::make_shared<Tensor>(t->To(DataType::kFLOAT32));
+  };
+  x->grad_accumulator()->Backward({seed});
+  ASSERT_NE(x->grad(), nullptr);
+  auto buffer = x->grad()->DataPtr();
+  x->grad_accumulator()->Backward({seed});
+  EXPECT_EQ(x->grad()->DataPtr(), buffer);
+  test::ExpectTensorFloatEqual(as_float(x->grad()), {2, -4, 8});
+  optimizers::SGD optimizer(std::vector<std::shared_ptr<Tensor>>{x}, 0.25f);
+  optimizer.Step();
+  test::ExpectTensorFloatEqual(as_float(x), {0.5f, 2, -1});
+  x->MarkGradOverwriteOnNextAccum();
+  x->grad_accumulator()->Backward({seed});
+  EXPECT_EQ(x->grad()->DataPtr(), buffer);
+  EXPECT_EQ(hook->calls, 3);
+  test::ExpectTensorFloatEqual(as_float(x->grad()), {1, -2, 4});
+  test::ExpectTensorFloatEqual(seed, {1, -2, 4});
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradForwardTest);

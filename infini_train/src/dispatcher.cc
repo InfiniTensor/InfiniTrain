@@ -1,10 +1,26 @@
 #include "infini_train/include/dispatcher.h"
 
+#include "infini_train/include/tensor.h"
+
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
 #endif
 
 namespace infini_train {
+
+void Dispatcher::PrepareInput(const std::string &op,
+                              std::shared_ptr<Tensor> &input) {
+  if (input) {
+    input = input->ContiguousForOp(op.c_str());
+  }
+}
+
+void Dispatcher::PrepareInput(const std::string &op,
+                              std::vector<std::shared_ptr<Tensor>> &inputs) {
+  for (auto &input : inputs) {
+    PrepareInput(op, input);
+  }
+}
 
 Dispatcher &Dispatcher::Instance() {
   static Dispatcher instance;

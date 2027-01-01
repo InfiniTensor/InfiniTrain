@@ -9,6 +9,7 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -330,11 +331,32 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     slot = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    CHECK(slot->GetDevice() == device)
+        << "Gradient contributions on different devices";
+    CHECK(slot->Dims() == grad_output->Dims())
+        << "Gradient contribution shape mismatch";
+    // A join can precede the leaf by several views. Keep the wider compute
+    // type here, independent of which consumer finishes first.
+    if (slot->Dtype() != grad_output->Dtype()) {
+      CHECK(IsFloatingPointDType(slot->Dtype()) &&
+            IsFloatingPointDType(grad_output->Dtype()))
+          << "Cannot combine non-floating gradient types";
+      const auto dtype = PromoteDataTypes(slot->Dtype(), grad_output->Dtype());
+      if (slot->Dtype() != dtype) {
+        slot = std::make_shared<Tensor>(slot->To(dtype));
+      }
+      if (grad_output->Dtype() != dtype) {
+        grad_output = std::make_shared<Tensor>(grad_output->To(dtype));
+      }
+    }
     // A full-size contiguous view can still alias the caller or another edge.
     if (!slot->IsContiguous() || slot.use_count() != 1 ||
         !slot->HasUniqueStorage()) {
       slot = slot->CopiedContiguous("AccumulateGradBackward",
                                     "private writable gradient");
+    }
+    if (device.IsPrivateUse1() && !grad_output->IsContiguous()) {
+      grad_output = grad_output->ContiguousForOp("AccumulateGradBackward");
     }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});

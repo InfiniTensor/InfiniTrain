@@ -13,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -215,13 +216,10 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   auto k = parts[1];
   auto v = parts[2];
   if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
-            ->Reshape(q_shape);
-
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
-            ->Reshape(k_shape);
+    // RMSNorm reduces only D. Flattening the token and head dimensions of
+    // packed QKV would copy rows separated by the other projections.
+    q = (*modules_[kQNormLayerName])({q})[0];
+    k = (*modules_[kKNormLayerName])({k})[0];
   }
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
@@ -264,11 +262,15 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
+    // Write the value product in projection order when the backend can do
+    // so. Matmul still sees [B,H,T,D] inputs and gradients.
+    y = std::make_shared<autograd::Matmul>(
+            autograd::Matmul::OutputLayout::kInterleavedHeads)
+            ->Apply({att, v})[0];
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)
-  y = y->Transpose(1, 2)->Contiguous()->View({B, T, C_local});
+  y = y->Transpose(1, 2)->Reshape({B, T, C_local});
   // output projection
   // (B, T, C_local) -> RowParallelLinear(C, C) -> (B, T, C)
   y = (*modules_[kCProjLayerName])({y})[0];

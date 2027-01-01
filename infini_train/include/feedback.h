@@ -59,6 +59,11 @@ class StrideFeedback {
   // already have a record and explicit contiguous() is not a fallback.
   void RecordCopy(const char *op, const Tensor &source, const char *reason);
 
+  // A path choice is not a kernel call or a physical copy. Use fixed reason
+  // strings so the number of counters is independent of the input shapes.
+  void RecordDecision(const char *op, const char *reason);
+  std::map<std::string, uint64_t> Decisions() const;
+
   // 按算子名排序后返回快照，便于测试与报告导出。
   std::vector<OpStrideRecord> Snapshot() const;
 
@@ -75,6 +80,7 @@ class StrideFeedback {
 
   mutable std::mutex mutex_;
   std::map<std::string, OpStrideRecord> records_;
+  std::map<std::string, uint64_t> decisions_;
   std::atomic<bool> enabled_{false};
 };
 

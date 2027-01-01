@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <numeric>
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/common/common.h"
@@ -2023,9 +2024,11 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
 
 // A contiguous right-aligned suffix is a matrix of repeated rows. One
 // block owns each tile of columns, so grad_b never needs an atomic add.
-template <typename T>
-__global__ void AddBackwardSuffixKernel(const T *grad, T *grad_a, T *grad_b,
-                                        int64_t rows, int64_t width) {
+template <typename T, bool Multiply = false>
+__global__ void BinaryBackwardSuffixKernel(const T *grad, T *grad_a, T *grad_b,
+                                           int64_t rows, int64_t width,
+                                           const T *a = nullptr,
+                                           const T *b = nullptr) {
   __shared__ float sums[8][32];
   const int x = threadIdx.x;
   const int y = threadIdx.y;
@@ -2035,8 +2038,13 @@ __global__ void AddBackwardSuffixKernel(const T *grad, T *grad_a, T *grad_b,
     for (int64_t r = y; r < rows; r += blockDim.y) {
       const int64_t i = r * width + col;
       const T value = grad[i];
-      grad_a[i] = value;
-      sum += common::cuda::Cast<float>(value);
+      if constexpr (Multiply) {
+        grad_a[i] = value * b[col];
+        sum += value * a[i];
+      } else {
+        grad_a[i] = value;
+        sum += common::cuda::Cast<float>(value);
+      }
     }
   }
   sums[y][x] = sum;
@@ -2071,11 +2079,11 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
               core::GetDeviceGuardImpl(device.type())->GetStream(device))
               ->cuda_stream();
       auto launch = [&]<typename T>() {
-        AddBackwardSuffixKernel<<<CEIL_DIV(width, 32), dim3(32, 8), 0,
-                                  stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_a->DataPtr()),
-            static_cast<T *>(grad_b->DataPtr()), rows, width);
+        BinaryBackwardSuffixKernel<T>
+            <<<CEIL_DIV(width, 32), dim3(32, 8), 0, stream>>>(
+                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<T *>(grad_a->DataPtr()),
+                static_cast<T *>(grad_b->DataPtr()), rows, width);
       };
       if (dtype == DataType::kFLOAT32) {
         launch.template operator()<float>();
@@ -2137,9 +2145,106 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// [N, D] * [N, 1]: a single block owns each scale gradient. In particular,
+// MoE routing must not depend on the arrival order of rounded atomic adds.
+template <typename T, typename Grad, int Threads>
+__global__ void MulBackwardRowScaleKernel(const Grad *grad, const T *a,
+                                          const T *b, T *grad_a, T *grad_b,
+                                          int64_t width, int64_t grad_row,
+                                          int64_t grad_col, int64_t a_row,
+                                          int64_t a_col, int64_t b_row) {
+  using Reduce = cub::BlockReduce<float, Threads>;
+  __shared__ typename Reduce::TempStorage storage;
+  const int64_t row = blockIdx.x;
+  const T scale = b[row * b_row];
+  float sum = 0.0f;
+  for (int64_t col = threadIdx.x; col < width; col += Threads) {
+    // Match BinaryBackward's cast to the saved operands' compute type,
+    // without materializing an FP32 upstream gradient as a BF16 tensor.
+    const T g = common::cuda::Cast<T>(grad[row * grad_row + col * grad_col]);
+    grad_a[row * width + col] = Mul<T>(g, scale);
+    sum += common::cuda::Cast<float>(g) *
+           common::cuda::Cast<float>(a[row * a_row + col * a_col]);
+  }
+  const float total = Reduce(storage).Sum(sum);
+  if (threadIdx.x == 0) {
+    grad_b[row] = common::cuda::Cast<T>(total);
+  }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  const auto &dims = a->Dims();
+  const auto dtype = a->Dtype();
+  const auto &scales = b->Dims();
+  const bool matrix = dims.size() == 2;
+  // RMSNorm's learned weight is shared across rows, unlike the per-row
+  // inverse RMS. Reduce over rows in a fixed order for each feature.
+  const bool suffix = dims.size() >= 2 && scales.size() == 1 &&
+                      scales.front() == dims.back() && dims.back() >= 32 &&
+                      dims.back() <= INT32_MAX && dtype == DataType::kFLOAT32 &&
+                      b->Dtype() == dtype && grad_output->Dtype() == dtype &&
+                      grad_output->Dims() == dims && a->IsContiguous() &&
+                      b->IsContiguous() && grad_output->IsContiguous() &&
+                      a->NumElements() / dims.back() > 1 &&
+                      a->NumElements() / dims.back() <= 8192;
+  // Higher ranks can share the matrix path when the leading dimensions
+  // collapse to contiguous rows, e.g. [B,T,D] * [B,T,1] in RMSNorm.
+  const bool row_scale =
+      dims.size() >= 2 && scales.size() == dims.size() && scales.back() == 1 &&
+      dims.back() >= 32 && dims.back() <= 8192 && b->NumElements() > 0 &&
+      b->NumElements() <= INT32_MAX && grad_output->Dims() == dims &&
+      std::equal(dims.begin(), dims.end() - 1, scales.begin()) &&
+      (matrix || (a->IsContiguous() && b->IsContiguous() &&
+                  grad_output->IsContiguous())) &&
+      dtype == b->Dtype() &&
+      (dtype == grad_output->Dtype() ||
+       grad_output->Dtype() == DataType::kFLOAT32) &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16);
+  if (row_scale || suffix) {
+    const auto device = grad_output->GetDevice();
+    auto grad_a = std::make_shared<Tensor>(dims, dtype, device);
+    auto grad_b = std::make_shared<Tensor>(b->Dims(), dtype, device);
+    const auto stream =
+        dynamic_cast<core::cuda::CudaStream *>(
+            core::GetDeviceGuardImpl(device.type())->GetStream(device))
+            ->cuda_stream();
+    auto launch = [&]<typename T, typename Grad>() {
+      constexpr int threads = 256;
+      const int64_t width = dims.back();
+      MulBackwardRowScaleKernel<T, Grad, threads>
+          <<<b->NumElements(), threads, 0, stream>>>(
+              static_cast<const Grad *>(grad_output->DataPtr()),
+              static_cast<const T *>(a->DataPtr()),
+              static_cast<const T *>(b->DataPtr()),
+              static_cast<T *>(grad_a->DataPtr()),
+              static_cast<T *>(grad_b->DataPtr()), width,
+              matrix ? grad_output->Strides()[0] : width,
+              grad_output->Strides().back(), matrix ? a->Strides()[0] : width,
+              a->Strides().back(), matrix ? b->Strides()[0] : 1);
+    };
+    if (suffix) {
+      const int64_t width = dims.back();
+      BinaryBackwardSuffixKernel<float, true>
+          <<<CEIL_DIV(width, 32), dim3(32, 8), 0, stream>>>(
+              static_cast<const float *>(grad_output->DataPtr()),
+              static_cast<float *>(grad_a->DataPtr()),
+              static_cast<float *>(grad_b->DataPtr()), a->NumElements() / width,
+              width, static_cast<const float *>(a->DataPtr()),
+              static_cast<const float *>(b->DataPtr()));
+    } else if (dtype == DataType::kFLOAT32) {
+      launch.template operator()<float, float>();
+    } else if (grad_output->Dtype() == DataType::kFLOAT32) {
+      launch.template operator()<nv_bfloat16, float>();
+    } else {
+      launch.template operator()<nv_bfloat16, nv_bfloat16>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+    RecordNativeStride("ElementwiseBinaryBackward", *grad_output,
+                       suffix ? "suffix mul reduction" : "row scale reduction");
+    return {grad_a, grad_b};
+  }
   DISPATCH_WITH_DEFAULT(
       grad_output->Dtype(), return BinaryBackward(
                                 grad_output, a, b, a->Dims(), b->Dims(),

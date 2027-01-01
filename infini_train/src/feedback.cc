@@ -106,6 +106,20 @@ void StrideFeedback::RecordCopy(const char *op, const Tensor &source,
   record.last_layout = std::move(layout);
 }
 
+void StrideFeedback::RecordDecision(const char *op, const char *reason) {
+  if (!enabled()) {
+    return;
+  }
+  const auto key = std::string(op) + ": " + reason;
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++decisions_[key];
+}
+
+std::map<std::string, uint64_t> StrideFeedback::Decisions() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return decisions_;
+}
+
 std::vector<OpStrideRecord> StrideFeedback::Snapshot() const {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<OpStrideRecord> snapshot;
@@ -118,8 +132,9 @@ std::vector<OpStrideRecord> StrideFeedback::Snapshot() const {
 
 std::string StrideFeedback::Report() const {
   const auto snapshot = Snapshot();
+  const auto decisions = Decisions();
   std::ostringstream os;
-  if (snapshot.empty()) {
+  if (snapshot.empty() && decisions.empty()) {
     os << "[StrideFeedback] no record. Enable with INFINI_TRAIN_FEEDBACK=1 or "
           "SetEnabled(true).\n";
     return os.str();
@@ -155,12 +170,16 @@ std::string StrideFeedback::Report() const {
     }
     os << "\n";
   }
+  for (const auto &[key, count] : decisions) {
+    os << "[StrideDecision] " << key << " count=" << count << "\n";
+  }
   return os.str();
 }
 
 void StrideFeedback::Reset() {
   std::lock_guard<std::mutex> lock(mutex_);
   records_.clear();
+  decisions_.clear();
 }
 
 void StrideFeedback::DumpReportIfEnabled() {

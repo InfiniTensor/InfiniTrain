@@ -1,15 +1,16 @@
 #include "infini_train/include/autograd/transform.h"
 
-#include <stddef.h>
-
 #include <algorithm>
+#include <cstdlib>
 #include <ostream>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -185,6 +186,28 @@ std::vector<std::shared_ptr<Tensor>> Expand::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
   auto device = grad_output->GetDevice().type();
+  auto &dispatcher = Dispatcher::Instance();
+  if (!dispatcher.HasKernel({device, "ExpandBackward"})) {
+    feedback::StrideFeedback::Instance().RecordDecision(
+        "ExpandBackward", "reduce broadcast axes with SumForward");
+    if (grad_output->NumElements() == 0) {
+      auto zero = std::make_shared<Tensor>(input_dims_, grad_output->Dtype(),
+                                           grad_output->GetDevice());
+      if (zero->NumElements() != 0) {
+        zero->Fill(0.0);
+      }
+      return {zero};
+    }
+    auto grad = grad_output->ContiguousForOp("ExpandBackward");
+    const auto pad = grad->Dims().size() - input_dims_.size();
+    for (size_t i = 0; i < grad->Dims().size(); ++i) {
+      if ((i < pad || input_dims_[i - pad] == 1) && grad->Dims()[i] != 1) {
+        grad = dispatcher.Call<std::shared_ptr<Tensor>>(
+            {device, "SumForward"}, grad, static_cast<int64_t>(i), true);
+      }
+    }
+    return {std::make_shared<Tensor>(*grad, 0, input_dims_)};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "ExpandBackward"}, grad_output, input_dims_)};
 }
@@ -226,12 +249,44 @@ std::vector<std::shared_ptr<Tensor>> Mask::Backward(
       {device, "MaskBackward"}, grad_output, mask_)};
 }
 
+namespace {
+// A singleton repeat axis is used by grouped-query attention. Keep the
+// general path for contiguous tensors and other shapes or providers.
+bool CanRepeatRows(const Tensor &value, const std::vector<int64_t> &original,
+                   int64_t repeat, int64_t axis, bool backward) {
+  if (!value.GetDevice().IsPrivateUse1() || axis != 2 || repeat < 2 ||
+      repeat > 16 || original.size() != 5 || original[2] != 1 ||
+      value.Dims().size() != 5 || value.NumElements() == 0 ||
+      value.IsContiguous() ||
+      (value.Dtype() != DataType::kFLOAT32 &&
+       value.Dtype() != DataType::kBFLOAT16) ||
+      value.Strides()[backward ? 3 : 4] != 1) {
+    return false;
+  }
+  if (backward) {
+    const auto &dims = value.Dims();
+    if (dims[2] != repeat || dims[0] != original[0] || dims[1] != original[1] ||
+        dims[3] != original[3] || dims[4] != original[4]) {
+      return false;
+    }
+  }
+  return Dispatcher::Instance().HasKernel(
+             {value.GetDevice().type(), "StridedRepeatRows"}) &&
+         std::getenv("INFINI_TRAIN_DISABLE_STRIDED_REPEAT") == nullptr;
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  if (CanRepeatRows(*input, input->Dims(), repeat_, dim_, false)) {
+    return {Dispatcher::Instance()
+                .GetKernel({device, "StridedRepeatRows"})
+                .Call<std::shared_ptr<Tensor>>(input, repeat_, false)};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "RepeatInterleaveForward"}, input, repeat_, dim_)};
 }
@@ -248,6 +303,11 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  if (CanRepeatRows(*grad_output, input_dims_, repeat_, dim_, true)) {
+    return {Dispatcher::Instance()
+                .GetKernel({device, "StridedRepeatRows"})
+                .Call<std::shared_ptr<Tensor>>(grad_output, repeat_, true)};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
 }
@@ -298,7 +358,16 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
                                   [](const auto &g) { return bool(g); });
   CHECK(first != grad_outputs.end()) << "Split: missing all gradients";
   const auto device = (*first)->GetDevice();
-  const auto dtype = (*first)->Dtype();
+  auto dtype = (*first)->Dtype();
+  // Packed Q/K/V can have different backward compute types. Decide the
+  // common type before allocating zeros for any unused pieces.
+  for (const auto &grad : grad_outputs) {
+    if (grad && grad->Dtype() != dtype) {
+      CHECK(IsFloatingPointDType(dtype) && IsFloatingPointDType(grad->Dtype()))
+          << "Split: cannot combine non-floating gradient types";
+      dtype = PromoteDataTypes(dtype, grad->Dtype());
+    }
+  }
   const int64_t axis = NormalizeDim(dim_, input_dims_.size());
   auto grads = grad_outputs;
   auto shape = input_dims_;
@@ -309,11 +378,31 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
       grads[i]->Fill(0.0);
     } else {
       CHECK(grads[i]->Dims() == shape) << "Split: wrong gradient shape";
-      CHECK(grads[i]->GetDevice() == device && grads[i]->Dtype() == dtype);
+      CHECK(grads[i]->GetDevice() == device) << "Split: wrong gradient device";
+      if (grads[i]->Dtype() != dtype) {
+        grads[i] = std::make_shared<Tensor>(grads[i]->To(dtype));
+      }
     }
   }
   if (grads.size() == 1) {
     return {grads[0]};
+  }
+  // The final axis of each Q, K and V row stays packed, even when
+  // different gradients arrive in different physical head orders.
+  if (device.IsPrivateUse1() && axis == 2 && input_dims_.size() == 4 &&
+      grads.size() == 3 &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16) &&
+      std::all_of(grads.begin(), grads.end(),
+                  [](const auto &g) {
+                    return g->NumElements() > 0 && g->Strides().back() == 1;
+                  }) &&
+      std::any_of(grads.begin(), grads.end(),
+                  [](const auto &g) { return !g->IsContiguous(); }) &&
+      Dispatcher::Instance().HasKernel({device.type(), "StridedJoinHeads"}) &&
+      std::getenv("INFINI_TRAIN_DISABLE_JOIN_HEADS") == nullptr) {
+    return {Dispatcher::Instance()
+                .GetKernel({device.type(), "StridedJoinHeads"})
+                .Call<std::shared_ptr<Tensor>>(grads)};
   }
   // The disjoint pieces cover the parent exactly once. Concatenation needs
   // neither a full-sized zero buffer per piece nor a subsequent reduction.
@@ -351,8 +440,8 @@ std::vector<std::shared_ptr<Tensor>> Concat::Forward(
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
 
-  auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatForward"});
-  return {kernel.Call<std::shared_ptr<Tensor>>(input_tensors, dim_)};
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "ConcatForward"}, input_tensors, dim_)};
 }
 
 void Concat::SetupContext(
@@ -368,9 +457,8 @@ std::vector<std::shared_ptr<Tensor>> Concat::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
-  auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatBackward"});
-  return kernel.Call<std::vector<std::shared_ptr<Tensor>>>(
-      grad_output, input_dims_list_, dim_);
+  return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+      {device, "ConcatBackward"}, grad_output, input_dims_list_, dim_);
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Forward(
