@@ -34,6 +34,7 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 
+#include "infini_train/src/autograd/split_backward.h"
 #include "infini_train/src/kernels/common/strided_layout.h"
 #include "infini_train/src/tensor_view_options.h"
 #include "tests/common/test_utils.h"
@@ -51,6 +52,9 @@ TEST(TensorViewOptionsTest, OptimizationsDefaultOnAndRespectOverrides) {
   check("INFINITRAIN_REUSE_FIRST_GRAD", view_options::ReuseFirstGrad());
   check("INFINITRAIN_REUSE_LINEAR_GRAD_CAST",
         view_options::ReuseLinearGradCast());
+  check("INFINITRAIN_VECTOR_CAST", view_options::VectorCast());
+  check("INFINITRAIN_VECTOR_COPY", view_options::VectorCopy());
+  check("INFINITRAIN_PACK_QKV", view_options::PackQkv());
   check("INFINITRAIN_CAST_COALESCE_DIMS", view_options::CoalesceCastDims());
   check("INFINITRAIN_STRIDED_ADD", view_options::StridedAdd());
   check("INFINITRAIN_MIXED_ADD", view_options::MixedAdd());
@@ -993,6 +997,104 @@ TEST_P(TensorViewTest, RepeatInterleaveBackwardReadsNoncontiguousGradient) {
                  entry.kernel == "RepeatInterleaveBackward" &&
                  entry.operand == 0 && entry.path == expected_path;
         }));
+  }
+}
+
+TEST_P(TensorViewTest, VectorCastMatchesUnalignedAndHandlesTails) {
+  for (int64_t count : {1023, 1024, 1025, 1026, 1027, 4101}) {
+    SCOPED_TRACE(count);
+    std::vector<float> values(count + 1);
+    for (int64_t i = 0; i < count; ++i) {
+      values[i + 1] = (i % 521 - 260) / 13.f;
+    }
+    const auto dense =
+        std::make_shared<Tensor>(values.data() + 1, std::vector<int64_t>{count},
+                                 DataType::kFLOAT32, GetDevice());
+    auto padded =
+        std::make_shared<Tensor>(values.data(), std::vector<int64_t>{count + 1},
+                                 DataType::kFLOAT32, GetDevice());
+    auto offset = padded->Narrow(0, 1, count);
+    auto expected = std::make_shared<Tensor>(offset->To(DataType::kBFLOAT16));
+    auto reference = std::make_shared<Tensor>(padded->Dims(),
+                                              DataType::kBFLOAT16, GetDevice());
+    auto slice = reference->Narrow(0, 1, count);
+    slice->CopyFrom(*expected);
+    auto converted = std::make_shared<Tensor>(dense->To(DataType::kBFLOAT16));
+    EXPECT_EQ(ReadValues(converted->To(DataType::kFLOAT32)),
+              ReadValues(slice->To(DataType::kFLOAT32)));
+  }
+}
+
+TEST_P(TensorViewTest, VectorCopyPreservesHeadsAndPadding) {
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    for (int64_t width : {64, 65}) {
+      const std::vector<int64_t> shape{2, 4, 8, width};
+      std::vector<float> values(64 * width);
+      for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<float>(i % 251);
+      }
+      auto src = std::make_shared<Tensor>(values.data(), shape,
+                                          DataType::kFLOAT32, GetDevice());
+      auto typed = std::make_shared<Tensor>(src->To(dtype));
+      auto transposed = typed->Transpose(1, 2);
+      auto dense = transposed->ContiguousCopy();
+      std::vector<float> heads;
+      for (int batch = 0; batch < 2; ++batch) {
+        for (int token = 0; token < 8; ++token) {
+          for (int head = 0; head < 4; ++head) {
+            auto first =
+                values.begin() + ((batch * 4 + head) * 8 + token) * width;
+            heads.insert(heads.end(), first, first + width);
+          }
+        }
+      }
+      EXPECT_EQ(ReadValues(dense->To(DataType::kFLOAT32)), heads);
+      auto dst = std::make_shared<Tensor>(shape, dtype, GetDevice());
+      dst->Transpose(1, 2)->CopyFrom(*dense);
+      EXPECT_EQ(ReadValues(dst->To(DataType::kFLOAT32)), values);
+      auto padded = typed->Narrow(3, 0, 64)->ContiguousCopy();
+      std::vector<float> expected;
+      for (int row = 0; row < 64; ++row) {
+        auto first = values.begin() + row * width;
+        expected.insert(expected.end(), first, first + 64);
+      }
+      EXPECT_EQ(ReadValues(padded->To(DataType::kFLOAT32)), expected);
+    }
+  }
+}
+
+TEST_P(TensorViewTest, QkvSplitBackwardPacksAlignedAndOffsetRows) {
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    for (int64_t offset : {0, 1}) {
+      const std::vector<int64_t> widths{2048, 512, 512};
+      std::vector<std::shared_ptr<Tensor>> grads;
+      std::vector<float> expected;
+      for (int64_t width : widths) {
+        std::vector<float> values(3 * width + offset);
+        for (int64_t i = 0; i < 3 * width; ++i) {
+          values[i + offset] =
+              static_cast<float>((i + grads.size() * 37) % 251);
+        }
+        auto src = std::make_shared<Tensor>(
+            values.data(), std::vector<int64_t>{3 * width + offset},
+            DataType::kFLOAT32, GetDevice());
+        auto typed = std::make_shared<Tensor>(src->To(dtype));
+        grads.push_back(
+            typed->Narrow(0, offset, 3 * width)->View({1, 3, width}));
+      }
+      for (int row = 0; row < 3; ++row) {
+        for (size_t i = 0; i < widths.size(); ++i) {
+          for (int col = 0; col < widths[i]; ++col) {
+            expected.push_back(
+                static_cast<float>((row * widths[i] + col + i * 37) % 251));
+          }
+        }
+      }
+      auto packed = autograd::SplitBackward(grads, {1, 3, 3072}, widths, -1,
+                                            GetDevice(), true);
+      ASSERT_EQ(packed->Dtype(), dtype);
+      EXPECT_EQ(ReadValues(packed->To(DataType::kFLOAT32)), expected);
+    }
   }
 }
 

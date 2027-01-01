@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -8,11 +10,13 @@
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::kernels::cuda {
 __device__ __forceinline__ int64_t UpperBoundI64(const int64_t *offsets,
@@ -54,6 +58,28 @@ __global__ void ConcatForwardKernel(const T **inputs, T *output,
 
   const T *input = inputs[s];
   output[idx] = input[n * (Ki * D) + k_local * D + d];
+}
+
+// Split backward produces three dense gradients. Passing their addresses
+// and widths by value avoids staging two device arrays for every layer.
+__global__ void PackQkvKernel(const uint8_t *q, const uint8_t *k,
+                              const uint8_t *v, uint8_t *output, size_t rows,
+                              size_t q_bytes, size_t kv_bytes) {
+  const size_t width = q_bytes + 2 * kv_bytes;
+  for (size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    for (size_t col = threadIdx.x * 16; col < width; col += blockDim.x * 16) {
+      const uint8_t *src;
+      if (col < q_bytes) {
+        src = q + row * q_bytes + col;
+      } else if (col < q_bytes + kv_bytes) {
+        src = k + row * kv_bytes + (col - q_bytes);
+      } else {
+        src = v + row * kv_bytes + (col - q_bytes - kv_bytes);
+      }
+      memcpy(__builtin_assume_aligned(output + row * width + col, 16),
+             __builtin_assume_aligned(src, 16), 16);
+    }
+  }
 }
 
 std::shared_ptr<Tensor> ConcatForward(
@@ -98,17 +124,41 @@ std::shared_ptr<Tensor> ConcatForward(
   const int64_t num_inputs = static_cast<int64_t>(inputs.size());
   const int64_t K_total = out_dims[dim];
 
+  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
+                           infini_train::core::GetDeviceGuardImpl(device.type())
+                               ->GetStream(device))
+                           ->cuda_stream();
+
+  if (num_inputs == 3 && dim + 1 == static_cast<int64_t>(base_dims.size()) &&
+      N > 0 && Ks[0] > 0 && Ks[1] > 0 && Ks[1] == Ks[2] &&
+      (dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT32) &&
+      view_options::PackQkv() && !view_options::ForceContiguous()) {
+    const auto q_bytes = inputs[0]->SizeInBytes() / N;
+    const auto kv_bytes = inputs[1]->SizeInBytes() / N;
+    const auto *q = static_cast<const uint8_t *>(inputs[0]->DataPtr());
+    const auto *k = static_cast<const uint8_t *>(inputs[1]->DataPtr());
+    const auto *v = static_cast<const uint8_t *>(inputs[2]->DataPtr());
+    auto *out = static_cast<uint8_t *>(output->DataPtr());
+    const auto addresses =
+        reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+        reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(out);
+    if ((addresses | q_bytes | kv_bytes) % 16 == 0 &&
+        inputs[0]->IsContiguous() && inputs[1]->IsContiguous() &&
+        inputs[2]->IsContiguous()) {
+      const auto blocks = std::min<int64_t>(N, 65535);
+      PackQkvKernel<<<blocks, 256, 0, stream>>>(q, k, v, out, N, q_bytes,
+                                                kv_bytes);
+      CUDA_CHECK(cudaGetLastError());
+      return output;
+    }
+  }
+
   // offsets records the sum of Ks
   // offsets[i] = sum_{j < i} K_j
   std::vector<int64_t> host_offsets(num_inputs + 1, 0);
   for (int64_t i = 0; i < num_inputs; ++i) {
     host_offsets[i + 1] = host_offsets[i] + Ks[i];
   }
-
-  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
-                           infini_train::core::GetDeviceGuardImpl(device.type())
-                               ->GetStream(device))
-                           ->cuda_stream();
 
   int64_t total = N * K_total * D;
   int threads_per_block = 256;

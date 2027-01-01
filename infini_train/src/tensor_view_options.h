@@ -26,6 +26,21 @@ inline bool ReuseLinearGradCast() {
   return enabled;
 }
 
+inline bool VectorCast() {
+  static const bool enabled = OptimizationEnabled("INFINITRAIN_VECTOR_CAST");
+  return enabled;
+}
+
+inline bool VectorCopy() {
+  static const bool enabled = OptimizationEnabled("INFINITRAIN_VECTOR_COPY");
+  return enabled;
+}
+
+inline bool PackQkv() {
+  static const bool enabled = OptimizationEnabled("INFINITRAIN_PACK_QKV");
+  return enabled;
+}
+
 inline bool CoalesceCastDims() {
   static const bool enabled =
       OptimizationEnabled("INFINITRAIN_CAST_COALESCE_DIMS");

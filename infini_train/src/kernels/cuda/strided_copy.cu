@@ -41,6 +41,26 @@ __global__ void StridedCopyKernel(uint8_t *dst, const uint8_t *src,
   }
 }
 
+// Reinterpret the index in units of 16-byte packs. No pack may cross
+// a non-contiguous boundary, and every outer stride must preserve alignment.
+bool PackCopyIndex(StridedIndex &index, int64_t lanes) {
+  if (!index.rank) {
+    return true;
+  }
+  const auto last = index.rank - 1;
+  if (index.strides[last] != 1 || index.sizes[last] % lanes != 0) {
+    return false;
+  }
+  for (size_t axis = 0; axis < last; ++axis) {
+    if (index.strides[axis] % lanes != 0) {
+      return false;
+    }
+    index.strides[axis] /= lanes;
+  }
+  index.sizes[last] /= lanes;
+  return true;
+}
+
 void StridedCopy(Tensor &dst, const Tensor &src) {
   const size_t count = dst.NumElements();
   if (count == 0) {
@@ -60,6 +80,22 @@ void StridedCopy(Tensor &dst, const Tensor &src) {
   const bool copy_by_width = view_options::CopyByWidth();
   const auto addresses =
       reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(in);
+  if (copy_by_width && (width == 2 || width == 4) && addresses % 16 == 0 &&
+      count >= threads * 8 && view_options::VectorCopy() &&
+      !view_options::ForceContiguous()) {
+    const auto lanes = 16 / width;
+    auto packed_dst = dst_index;
+    auto packed_src = src_index;
+    if (count % lanes == 0 && PackCopyIndex(packed_dst, lanes) &&
+        PackCopyIndex(packed_src, lanes)) {
+      const auto packs = count / lanes;
+      const auto grid = std::min((packs - 1) / threads + 1, size_t{65535});
+      StridedCopyKernel<16><<<grid, threads, 0, cuda_stream>>>(
+          out, in, packed_dst, packed_src, packs, 16);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
   if (copy_by_width && width == 2 && addresses % 2 == 0) {
     StridedCopyKernel<2><<<blocks, threads, 0, cuda_stream>>>(
         out, in, dst_index, src_index, count, width);

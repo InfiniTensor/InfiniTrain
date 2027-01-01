@@ -1,6 +1,10 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <type_traits>
+
+#include <cuda_bf16.h>
 
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
@@ -25,6 +29,31 @@ __global__ void CastKernel(Tdst *dst, const Tsrc *src, size_t count,
            static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        index < count; index += step) {
     dst[index] = common::cuda::Cast<Tdst>(src[layout.Offset(index)]);
+  }
+}
+
+// Four elements fit in one aligned transaction on each side of an
+// FP32/BF16 cast. Keep the scalar conversion, including its rounding policy.
+template <typename Tdst, typename Tsrc>
+__global__ void VectorCastKernel(Tdst *dst, const Tsrc *src, size_t count) {
+  const auto tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const auto step = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const auto groups = count / 4;
+  for (size_t group = tid; group < groups; group += step) {
+    alignas(4 * sizeof(Tsrc)) Tsrc in[4];
+    alignas(4 * sizeof(Tdst)) Tdst out[4];
+    memcpy(in, __builtin_assume_aligned(src + group * 4, sizeof(in)),
+           sizeof(in));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      out[i] = common::cuda::Cast<Tdst>(in[i]);
+    }
+    memcpy(__builtin_assume_aligned(dst + group * 4, sizeof(out)), out,
+           sizeof(out));
+  }
+  if (tid < count % 4) {
+    const auto index = groups * 4 + tid;
+    dst[index] = common::cuda::Cast<Tdst>(src[index]);
   }
 }
 
@@ -59,6 +88,21 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
         auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
         auto src = static_cast<const Tsrc *>(input->DataPtr());
 
+        if constexpr ((std::is_same_v<Tsrc, float> &&
+                       std::is_same_v<Tdst, nv_bfloat16>) ||
+                      (std::is_same_v<Tdst, float> &&
+                       std::is_same_v<Tsrc, nv_bfloat16>)) {
+          if (layout.rank == 0 && num_elements >= 4 * threads &&
+              view_options::VectorCast() && !view_options::ForceContiguous() &&
+              reinterpret_cast<uintptr_t>(src) % (4 * sizeof(Tsrc)) == 0 &&
+              reinterpret_cast<uintptr_t>(dst) % (4 * sizeof(Tdst)) == 0) {
+            const auto grid =
+                std::min((num_elements / 4 - 1) / threads + 1, size_t{65535});
+            VectorCastKernel<<<grid, threads, 0, cuda_stream>>>(dst, src,
+                                                                num_elements);
+            return;
+          }
+        }
         CastKernel<<<blocks, threads, 0, cuda_stream>>>(dst, src, num_elements,
                                                         layout);
       },
