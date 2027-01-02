@@ -86,6 +86,28 @@ class Module : public std::enable_shared_from_this<Module> {
 
   virtual std::vector<std::shared_ptr<Tensor>> Buffers() const;
 
+  // Named buffer lookup, mirroring NamedParameters. Buffers are stateful
+  // tensors (e.g. BatchNorm running statistics) that belong in StateDict but
+  // are not Optimizer parameters.
+  std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> NamedBuffers(
+      const std::string &prefix = "", bool recurse = true) const;
+  bool has_buffer(const std::string &name) const;
+  std::shared_ptr<Tensor> *mutable_buffer(const std::string &name);
+  const std::shared_ptr<Tensor> &buffer(const std::string &name) const;
+  void RegisterBuffer(const std::string &name,
+                      const std::shared_ptr<Tensor> &buffer,
+                      bool requires_grad = false);
+
+  // Training / evaluation mode, recursively applied to submodules. Derived
+  // modules (notably BatchNorm2d and Dropout) read IsTraining() during Forward.
+  void Train(bool mode = true);
+  void Eval();
+  bool IsTraining() const;
+  // PyTorch-style aliases.
+  void train(bool mode = true);
+  void eval();
+  bool training() const;
+
   std::vector<std::shared_ptr<Module>> modules();
   std::shared_ptr<Module> &mutable_module(const std::string &name);
   const Module &module(const std::string &name) const;
@@ -148,6 +170,7 @@ class Module : public std::enable_shared_from_this<Module> {
  protected:
   Device device_;
   const std::string type_ = kUndefinedType;
+  bool training_ = true;
   std::unordered_map<std::string, std::shared_ptr<Module>> modules_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> parameters_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> buffers_;

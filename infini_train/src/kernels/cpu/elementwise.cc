@@ -22,6 +22,9 @@ namespace {
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (output->NumElements() >= 4096)
+#endif
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
     static_cast<float *>(output->DataPtr())[idx] =
         unary_fn(static_cast<float *>(input->DataPtr())[idx]);
@@ -34,6 +37,9 @@ std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (grad_input->NumElements() >= 4096)
+#endif
   for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
     const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
     const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
@@ -65,6 +71,9 @@ std::shared_ptr<Tensor> BinaryForward(
   const float *a_ptr = static_cast<float *>(a->DataPtr());
   const float *b_ptr = static_cast<float *>(b->DataPtr());
 
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (num_elements >= 4096)
+#endif
   for (int64_t idx = 0; idx < num_elements; ++idx) {
     int64_t tmp = idx, b_offset = 0;
     for (int i = 0; i < ndim; ++i) {
@@ -310,12 +319,47 @@ std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a,
 
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
+  if (a->Dims() == b->Dims()) {
+    auto output =
+        std::make_shared<Tensor>(a->Dims(), DataType::kFLOAT32, a->GetDevice());
+    const auto *a_data = static_cast<const float *>(a->DataPtr());
+    const auto *b_data = static_cast<const float *>(b->DataPtr());
+    auto *out = static_cast<float *>(output->DataPtr());
+    const int64_t count = a->NumElements();
+#ifdef USE_OMP
+#pragma omp parallel for simd schedule(static) if (count >= 4096)
+#endif
+    for (int64_t i = 0; i < count; ++i) {
+      out[i] = a_data[i] + b_data[i];
+    }
+    return output;
+  }
   return BinaryForward(a, b, [](float x, float y) { return x + y; });
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  if (a_dims == b_dims) {
+    const int64_t count = grad_output->NumElements();
+    CHECK_EQ(count, std::accumulate(a_dims.begin(), a_dims.end(), 1LL,
+                                    std::multiplies<int64_t>()));
+    auto grad_a = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32,
+                                           grad_output->GetDevice());
+    auto grad_b = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32,
+                                           grad_output->GetDevice());
+    const auto *grad = static_cast<const float *>(grad_output->DataPtr());
+    auto *a = static_cast<float *>(grad_a->DataPtr());
+    auto *b = static_cast<float *>(grad_b->DataPtr());
+#ifdef USE_OMP
+#pragma omp parallel for simd schedule(static) if (count >= 4096)
+#endif
+    for (int64_t i = 0; i < count; ++i) {
+      a[i] = grad[i];
+      b[i] = grad[i];
+    }
+    return {grad_a, grad_b};
+  }
   return BinaryBackward(
       grad_output, nullptr, nullptr, a_dims, b_dims,
       [](float, float) { return 1.0f; }, [](float, float) { return 1.0f; });

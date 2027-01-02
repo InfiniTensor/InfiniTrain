@@ -1,0 +1,19 @@
+HOST ac6dbd78eb80
+DATE 2026-12-19T20:55:09Z
+Copyright (c) 2018-2025 NVIDIA Corporation
+Version 2025.3.1.0 (build 36398880) (public-release)
+CapEff: CapEff:	00000000a80425fb
+0x00000000a80425fb=cap_chown,cap_dac_override,cap_fowner,cap_fsetid,cap_kill,cap_setgid,cap_setuid,cap_setpcap,cap_net_bind_service,cap_net_raw,cap_sys_chroot,cap_mknod,cap_audit_write,cap_setfcap
+RmProfilingAdminOnly: 1
+-r--r--r-- 1 root root 1087 Dec 19 16:31 /proc/driver/nvidia/params
+sysfs on /sys type sysfs (ro,nosuid,nodev,noexec,relatime)
+--- ncu attempt
+==PROF== Connected to process 38154 (/root/work/it295/build/5090/bench_vision_ops)
+==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters on the target device 0. For instructions on enabling permissions and to get more information see https://developer.nvidia.com/ERR_NVGPUCTRPERM
+infini,relu,128x64x32x32,fwd,1,0.2189
+infini,relu,128x64x32x32,bwd,1,0.2181
+infini,relu6,128x64x32x32,fwd,1,0.2191
+infini,relu6,128x64x32x32,bwd,1,0.2191
+infini,maxpool,128x64x32x32,fwd,1,0.2777
+==PROF== Disconnected from process 38154
+ncu_rc=1

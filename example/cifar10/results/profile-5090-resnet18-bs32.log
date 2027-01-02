@@ -1,0 +1,28 @@
+infini,resnet18,compute,bs32,step_ms,6.1741,data_ms,0.0009,img_s,5182.2
+
+=== Profiler Report for Rank 0 ===
+
+Tag: Untagged
+Peak Device Memory Usage: 0 MB
+Name                                    Count     Host Total(us)    Host %    Device Total(us)    Device %  Avg Host(us)    Avg Device(us)
+Conv2dBackwardWeight                    60        3594              22.19     3241                26.47     59              54
+Conv2dForward                           60        3434              21.20     3095                25.28     57              51
+Conv2dBackwardInput                     57        2688              16.59     2356                19.25     47              41
+BatchNormBackward                       60        1398              8.63      1073                8.76      23              17
+BatchNormForward                        60        1071              6.61      747                 6.10      17              12
+AccumulateGrad                          210       1821              11.24     717                 5.86      8               3
+ReluBackward                            51        577               3.56      305                 2.49      11              5
+ReluForward                             51        494               3.05      206                 1.68      9               4
+AddBackward                             24        269               1.66      136                 1.11      11              5
+AddForward                              24        257               1.59      124                 1.01      10              5
+LinearForward                           3         75                0.46      57                  0.47      25              19
+LinearBackwardWeight                    3         61                0.38      46                  0.38      20              15
+LinearBackwardInput                     3         48                0.30      33                  0.27      16              11
+MeanBackward                            6         57                0.35      27                  0.22      9               4
+MeanForward                             6         58                0.36      26                  0.21      9               4
+CrossEntropyForward                     3         36                0.22      20                  0.16      12              6
+CrossEntropyBackward                    3         30                0.19      15                  0.12      10              5
+LinearBackwardBias                      3         26                0.16      11                  0.09      8               3
+Fill                                    3         24                0.15      7                   0.06      8               2
+NoOpBackward                            18        90                0.56      0                   0.00      5               0
+NoOpForward                             18        90                0.56      0                   0.00      5               0

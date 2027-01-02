@@ -25,6 +25,10 @@ class Module;
 struct TrainerState {
   int64_t global_step = 0;
   int64_t consumed_train_samples = 0;
+  // Opaque RNG state used by data augmentation / sampling. The training loop
+  // owns the concrete generator; this field round-trips it through checkpoints
+  // so a resumed run reproduces the same augmentation stream.
+  uint64_t rng_state = 0;
   int64_t n_layer = 0;
   int64_t n_head = 0;
   int64_t n_kv_head = 0;

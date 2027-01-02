@@ -1,0 +1,197 @@
+===== runs r1-r2 (full runner log) =====
+=== ENV 2026-12-19T20:55:11Z
+21.03 21.64 19.75 20/7897 38175
+0, NVIDIA GeForce RTX 5090, 610.43.02, 32607 MiB, 3090 MHz, 14001 MHz
+1, NVIDIA GeForce RTX 5090, 610.43.02, 32607 MiB, 3090 MHz, 14001 MHz
+CHECK start gpu_compute_apps=0 shm_mb=0 load=21.03 21.64 19.75
+CHECK before_infini_resnet18_none_r1 gpu_compute_apps=0 shm_mb=0 load=21.03 21.64 19.75
+--- infini_resnet18_none_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.1511 sampled_train_acc 0.5833 lr 0.050000 throughput 9641.1 img/s epoch_time 5.18s step_ms 13.28 eval_ms 0.0 peak_mem 2371 MB
+    final step 780 time 10.67s throughput 9357.7 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_resnet18_none_r2 gpu_compute_apps=0 shm_mb=0 load=18.75 21.12 19.61
+--- infini_resnet18_none_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.1511 sampled_train_acc 0.5833 lr 0.050000 throughput 9616.5 img/s epoch_time 5.19s step_ms 13.31 eval_ms 0.0 peak_mem 2371 MB
+    final step 780 time 10.69s throughput 9338.3 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_resnet18_fp16_r1 gpu_compute_apps=0 shm_mb=0 load=18.22 20.94 19.57
+--- infini_resnet18_fp16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.1512 sampled_train_acc 0.5822 lr 0.050000 throughput 17937.0 img/s epoch_time 2.78s step_ms 7.14 eval_ms 0.0 peak_mem 1925 MB
+    final step 780 time 8.98s throughput 11119.2 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_resnet18_fp16_r2 gpu_compute_apps=0 shm_mb=0 load=18.36 20.89 19.57
+--- infini_resnet18_fp16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.1512 sampled_train_acc 0.5822 lr 0.050000 throughput 17954.9 img/s epoch_time 2.78s step_ms 7.13 eval_ms 0.0 peak_mem 1925 MB
+    final step 780 time 7.92s throughput 12603.4 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_resnet18_bf16_r1 gpu_compute_apps=0 shm_mb=0 load=18.43 20.81 19.56
+--- infini_resnet18_bf16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.1475 sampled_train_acc 0.5833 lr 0.050000 throughput 18145.1 img/s epoch_time 2.75s step_ms 7.05 eval_ms 0.0 peak_mem 1891 MB
+    final step 780 time 8.84s throughput 11291.8 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_resnet18_bf16_r2 gpu_compute_apps=0 shm_mb=0 load=20.46 21.16 19.68
+--- infini_resnet18_bf16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.1475 sampled_train_acc 0.5833 lr 0.050000 throughput 18162.6 img/s epoch_time 2.75s step_ms 7.05 eval_ms 0.0 peak_mem 1891 MB
+    final step 780 time 7.88s throughput 12667.3 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_none_r1 gpu_compute_apps=0 shm_mb=0 load=21.55 21.38 19.76
+--- torch_resnet18_none_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.1244 sampled_train_acc 0.5898 test_loss 1.0033 test_acc 0.6375 throughput 12967.8 img/s epoch_time 3.85s step_ms 9.87 eval_ms 330.8 peak_reserved 2362 MiB
+    final step 780 time 9.37s throughput 10649.7 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_none_r2 gpu_compute_apps=0 shm_mb=0 load=21.62 21.42 19.80
+--- torch_resnet18_none_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.1176 sampled_train_acc 0.5938 test_loss 1.0116 test_acc 0.6319 throughput 13010.6 img/s epoch_time 3.84s step_ms 9.84 eval_ms 346.6 peak_reserved 2362 MiB
+    final step 780 time 9.37s throughput 10650.2 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_fp16_r1 gpu_compute_apps=0 shm_mb=0 load=21.81 21.47 19.84
+--- torch_resnet18_fp16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.1043 sampled_train_acc 0.6006 test_loss 1.0006 test_acc 0.6418 throughput 12006.2 img/s epoch_time 4.16s step_ms 10.66 eval_ms 256.2 peak_reserved 666 MiB
+    final step 780 time 12.68s throughput 7872.2 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_fp16_r2 gpu_compute_apps=0 shm_mb=0 load=18.28 20.71 19.62
+--- torch_resnet18_fp16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.1344 sampled_train_acc 0.5908 test_loss 1.0291 test_acc 0.6243 throughput 12190.4 img/s epoch_time 4.10s step_ms 10.50 eval_ms 258.0 peak_reserved 688 MiB
+    final step 780 time 11.89s throughput 8397.2 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_bf16_r1 gpu_compute_apps=0 shm_mb=0 load=19.34 20.82 19.68
+--- torch_resnet18_bf16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.1182 sampled_train_acc 0.5850 test_loss 1.0080 test_acc 0.6342 throughput 12796.1 img/s epoch_time 3.90s step_ms 10.00 eval_ms 258.4 peak_reserved 718 MiB
+    final step 780 time 12.08s throughput 8261.8 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_bf16_r2 gpu_compute_apps=0 shm_mb=0 load=18.59 20.58 19.62
+--- torch_resnet18_bf16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.1086 sampled_train_acc 0.5928 test_loss 1.0098 test_acc 0.6339 throughput 17327.6 img/s epoch_time 2.88s step_ms 7.39 eval_ms 244.9 peak_reserved 690 MiB
+    final step 780 time 9.26s throughput 10787.3 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_none_r1 gpu_compute_apps=0 shm_mb=0 load=18.78 20.55 19.62
+--- infini_mobilenetv2_none_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.3763 sampled_train_acc 0.4979 lr 0.050000 throughput 11175.8 img/s epoch_time 4.47s step_ms 11.45 eval_ms 0.0 peak_mem 1679 MB
+    final step 780 time 9.26s throughput 10780.3 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_none_r2 gpu_compute_apps=0 shm_mb=0 load=21.20 21.01 19.78
+--- infini_mobilenetv2_none_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.3763 sampled_train_acc 0.4979 lr 0.050000 throughput 11139.4 img/s epoch_time 4.48s step_ms 11.49 eval_ms 0.0 peak_mem 1679 MB
+    final step 780 time 9.29s throughput 10746.9 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_fp16_r1 gpu_compute_apps=0 shm_mb=0 load=21.04 20.99 19.78
+--- infini_mobilenetv2_fp16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.2956 sampled_train_acc 0.5278 lr 0.050000 throughput 11934.7 img/s epoch_time 4.18s step_ms 10.73 eval_ms 0.0 peak_mem 1865 MB
+    final step 780 time 9.80s throughput 10185.5 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_fp16_r2 gpu_compute_apps=0 shm_mb=0 load=22.52 21.31 19.90
+--- infini_mobilenetv2_fp16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.2956 sampled_train_acc 0.5278 lr 0.050000 throughput 11933.3 img/s epoch_time 4.18s step_ms 10.73 eval_ms 0.0 peak_mem 1865 MB
+    final step 780 time 9.66s throughput 10338.1 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_bf16_r1 gpu_compute_apps=0 shm_mb=0 load=22.21 21.28 19.91
+--- infini_mobilenetv2_bf16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.3754 sampled_train_acc 0.4946 lr 0.050000 throughput 11250.2 img/s epoch_time 4.44s step_ms 11.38 eval_ms 0.0 peak_mem 1849 MB
+    final step 780 time 10.32s throughput 9676.0 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_bf16_r2 gpu_compute_apps=0 shm_mb=0 load=23.71 21.63 20.04
+--- infini_mobilenetv2_bf16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.3754 sampled_train_acc 0.4946 lr 0.050000 throughput 11253.6 img/s epoch_time 4.44s step_ms 11.37 eval_ms 0.0 peak_mem 1849 MB
+    final step 780 time 10.21s throughput 9780.7 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_none_r1 gpu_compute_apps=0 shm_mb=0 load=24.96 21.97 20.17
+--- torch_mobilenetv2_none_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.4485 sampled_train_acc 0.4639 test_loss 1.3282 test_acc 0.5102 throughput 9388.2 img/s epoch_time 5.32s step_ms 13.63 eval_ms 324.2 peak_reserved 1832 MiB
+    final step 780 time 12.72s throughput 7846.7 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_none_r2 gpu_compute_apps=0 shm_mb=0 load=30.50 23.28 20.62
+--- torch_mobilenetv2_none_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.4035 sampled_train_acc 0.4824 test_loss 1.2974 test_acc 0.5275 throughput 8883.9 img/s epoch_time 5.62s step_ms 14.41 eval_ms 311.0 peak_reserved 1832 MiB
+    final step 780 time 12.72s throughput 7851.7 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_fp16_r1 gpu_compute_apps=0 shm_mb=0 load=27.27 22.91 20.54
+--- torch_mobilenetv2_fp16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.3481 sampled_train_acc 0.5127 test_loss 1.2536 test_acc 0.5458 throughput 7166.3 img/s epoch_time 6.97s step_ms 17.86 eval_ms 385.7 peak_reserved 550 MiB
+    final step 780 time 19.88s throughput 5021.9 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_fp16_r2 gpu_compute_apps=0 shm_mb=0 load=21.71 22.00 20.31
+--- torch_mobilenetv2_fp16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.4282 sampled_train_acc 0.4854 test_loss 1.3233 test_acc 0.5180 throughput 6340.7 img/s epoch_time 7.87s step_ms 20.19 eval_ms 378.5 peak_reserved 550 MiB
+    final step 780 time 21.45s throughput 4655.1 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_bf16_r1 gpu_compute_apps=0 shm_mb=0 load=15.48 20.51 19.86
+--- torch_mobilenetv2_bf16_r1 rc=0
+    epoch 2/2 sampled_train_loss 1.4498 sampled_train_acc 0.4658 test_loss 1.3276 test_acc 0.5108 throughput 7204.8 img/s epoch_time 6.93s step_ms 17.77 eval_ms 419.1 peak_reserved 550 MiB
+    final step 780 time 17.11s throughput 5835.9 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_bf16_r2 gpu_compute_apps=0 shm_mb=0 load=12.24 19.44 19.52
+--- torch_mobilenetv2_bf16_r2 rc=0
+    epoch 2/2 sampled_train_loss 1.4498 sampled_train_acc 0.4658 test_loss 1.3276 test_acc 0.5108 throughput 7013.3 img/s epoch_time 7.12s step_ms 18.25 eval_ms 421.8 peak_reserved 550 MiB
+    final step 780 time 17.16s throughput 5817.0 img/s
+    shm_after_mb=0 apps_after=0
+CHECK end gpu_compute_apps=0 shm_mb=0 load=10.10 18.49 19.20
+=== END 2026-12-19T21:00:40Z
+
+===== run r3 (full runner log) =====
+=== ENV 2026-12-19T21:00:56Z
+8.71 17.76 18.95 3/7855 39373
+0, NVIDIA GeForce RTX 5090, 610.43.02, 32607 MiB, 3090 MHz, 14001 MHz
+1, NVIDIA GeForce RTX 5090, 610.43.02, 32607 MiB, 3090 MHz, 14001 MHz
+CHECK start gpu_compute_apps=0 shm_mb=0 load=8.71 17.76 18.95
+CHECK before_infini_resnet18_none_r3 gpu_compute_apps=0 shm_mb=0 load=8.71 17.76 18.95
+--- infini_resnet18_none_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.1511 sampled_train_acc 0.5833 lr 0.050000 throughput 9650.4 img/s epoch_time 5.17s step_ms 13.26 eval_ms 0.0 peak_mem 2371 MB
+    final step 780 time 10.66s throughput 9369.3 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_resnet18_fp16_r3 gpu_compute_apps=0 shm_mb=0 load=8.29 17.22 18.76
+--- infini_resnet18_fp16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.1512 sampled_train_acc 0.5822 lr 0.050000 throughput 17981.0 img/s epoch_time 2.78s step_ms 7.12 eval_ms 0.0 peak_mem 1925 MB
+    final step 780 time 7.91s throughput 12626.2 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_resnet18_bf16_r3 gpu_compute_apps=0 shm_mb=0 load=8.42 17.10 18.71
+--- infini_resnet18_bf16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.1475 sampled_train_acc 0.5833 lr 0.050000 throughput 18193.6 img/s epoch_time 2.74s step_ms 7.04 eval_ms 0.0 peak_mem 1891 MB
+    final step 780 time 7.87s throughput 12685.6 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_none_r3 gpu_compute_apps=0 shm_mb=0 load=8.24 16.77 18.58
+--- torch_resnet18_none_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.1332 sampled_train_acc 0.5986 test_loss 1.0255 test_acc 0.6296 throughput 13093.8 img/s epoch_time 3.81s step_ms 9.78 eval_ms 332.5 peak_reserved 2362 MiB
+    final step 780 time 9.29s throughput 10745.9 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_fp16_r3 gpu_compute_apps=0 shm_mb=0 load=7.00 16.07 18.33
+--- torch_resnet18_fp16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.1185 sampled_train_acc 0.5938 test_loss 1.0101 test_acc 0.6311 throughput 14246.4 img/s epoch_time 3.50s step_ms 8.98 eval_ms 246.0 peak_reserved 688 MiB
+    final step 780 time 10.23s throughput 9764.1 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_resnet18_bf16_r3 gpu_compute_apps=0 shm_mb=0 load=6.31 15.63 18.16
+--- torch_resnet18_bf16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.1243 sampled_train_acc 0.5840 test_loss 1.0095 test_acc 0.6348 throughput 12545.3 img/s epoch_time 3.98s step_ms 10.20 eval_ms 245.0 peak_reserved 690 MiB
+    final step 780 time 11.40s throughput 8754.2 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_none_r3 gpu_compute_apps=0 shm_mb=0 load=5.73 15.04 17.93
+--- infini_mobilenetv2_none_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.3763 sampled_train_acc 0.4979 lr 0.050000 throughput 11196.3 img/s epoch_time 4.46s step_ms 11.43 eval_ms 0.0 peak_mem 1679 MB
+    final step 780 time 9.24s throughput 10800.5 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_fp16_r3 gpu_compute_apps=0 shm_mb=0 load=5.46 14.68 17.78
+--- infini_mobilenetv2_fp16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.2956 sampled_train_acc 0.5278 lr 0.050000 throughput 11936.8 img/s epoch_time 4.18s step_ms 10.72 eval_ms 0.0 peak_mem 1865 MB
+    final step 780 time 9.70s throughput 10288.8 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_infini_mobilenetv2_bf16_r3 gpu_compute_apps=0 shm_mb=0 load=5.39 14.36 17.64
+--- infini_mobilenetv2_bf16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.3754 sampled_train_acc 0.4946 lr 0.050000 throughput 11252.4 img/s epoch_time 4.44s step_ms 11.38 eval_ms 0.0 peak_mem 1849 MB
+    final step 780 time 10.21s throughput 9781.7 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_none_r3 gpu_compute_apps=0 shm_mb=0 load=5.12 13.86 17.42
+--- torch_mobilenetv2_none_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.3722 sampled_train_acc 0.5049 test_loss 1.2803 test_acc 0.5315 throughput 8303.8 img/s epoch_time 6.01s step_ms 15.41 eval_ms 323.6 peak_reserved 1832 MiB
+    final step 780 time 13.40s throughput 7448.2 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_fp16_r3 gpu_compute_apps=0 shm_mb=0 load=7.90 14.05 17.43
+--- torch_mobilenetv2_fp16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.3481 sampled_train_acc 0.5127 test_loss 1.2536 test_acc 0.5458 throughput 6361.8 img/s epoch_time 7.85s step_ms 20.12 eval_ms 385.8 peak_reserved 550 MiB
+    final step 780 time 21.25s throughput 4699.4 img/s
+    shm_after_mb=0 apps_after=0
+CHECK before_torch_mobilenetv2_bf16_r3 gpu_compute_apps=0 shm_mb=0 load=8.55 13.73 17.23
+--- torch_mobilenetv2_bf16_r3 rc=0
+    epoch 2/2 sampled_train_loss 1.4498 sampled_train_acc 0.4658 test_loss 1.3276 test_acc 0.5108 throughput 7160.9 img/s epoch_time 6.97s step_ms 17.87 eval_ms 415.0 peak_reserved 550 MiB
+    final step 780 time 17.18s throughput 5810.1 img/s
+    shm_after_mb=0 apps_after=0
+CHECK end gpu_compute_apps=0 shm_mb=0 load=7.32 13.12 16.96
+=== END 2026-12-19T21:03:39Z

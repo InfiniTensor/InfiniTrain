@@ -137,6 +137,82 @@ std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
   return buffers;
 }
 
+std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+Module::NamedBuffers(const std::string &prefix, bool recurse) const {
+  std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> named_buffers;
+  std::vector<std::pair<std::string, std::shared_ptr<Module>>> named_modules;
+
+  if (recurse) {
+    named_modules = const_cast<Module *>(this)->NamedModules(
+        /*memory=*/nullptr, prefix, /*remove_duplicate=*/true);
+  } else {
+    named_modules.emplace_back(
+        prefix, std::const_pointer_cast<Module>(shared_from_this()));
+  }
+
+  for (const auto &[module_prefix, module] : named_modules) {
+    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> local_buffers;
+    local_buffers.reserve(module->buffers_.size());
+    for (const auto &[name, buffer] : module->buffers_) {
+      if (buffer != nullptr) {
+        local_buffers.emplace_back(name, buffer);
+      }
+    }
+    std::sort(
+        local_buffers.begin(), local_buffers.end(),
+        [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+
+    for (const auto &[name, buffer] : local_buffers) {
+      const std::string full_name =
+          module_prefix.empty() ? name : module_prefix + "." + name;
+      named_buffers.emplace_back(full_name, buffer);
+    }
+  }
+
+  return named_buffers;
+}
+
+bool Module::has_buffer(const std::string &name) const {
+  return buffers_.find(name) != buffers_.end();
+}
+
+std::shared_ptr<Tensor> *Module::mutable_buffer(const std::string &name) {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return &buffers_.at(name);
+}
+
+const std::shared_ptr<Tensor> &Module::buffer(const std::string &name) const {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return buffers_.at(name);
+}
+
+void Module::RegisterBuffer(const std::string &name,
+                            const std::shared_ptr<Tensor> &buffer,
+                            bool requires_grad) {
+  CHECK(buffer != nullptr);
+  buffer->set_requires_grad(requires_grad);
+  buffers_[name] = buffer;
+}
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    if (module) {
+      module->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(/*mode=*/false); }
+
+bool Module::IsTraining() const { return training_; }
+
+void Module::train(bool mode) { Train(mode); }
+
+void Module::eval() { Eval(); }
+
+bool Module::training() const { return IsTraining(); }
+
 std::vector<std::shared_ptr<Module>> Module::modules() {
   std::vector<std::shared_ptr<Module>> modules;
   auto named_modules = NamedModules();

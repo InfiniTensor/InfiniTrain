@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -14,6 +15,7 @@
 namespace infini_train {
 class Tensor;
 class HookHandle;
+enum class DataType : int8_t;
 template <typename HookType>
 class HookHandleImpl;
 }  // namespace infini_train
@@ -129,6 +131,9 @@ class Function : public std::enable_shared_from_this<Function> {
 
  private:
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  // Input dtypes before autocast. Backward kernels return gradients in their
+  // compute dtype; the autograd edge must receive the original tensor dtype.
+  std::vector<DataType> original_input_dtypes_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;

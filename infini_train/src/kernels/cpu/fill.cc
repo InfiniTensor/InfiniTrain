@@ -1,4 +1,4 @@
-#include <algorithm>
+#include <cstdint>
 #include <memory>
 
 #include "infini_train/include/device.h"
@@ -16,7 +16,10 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       [=]<typename T>() {
         auto data = reinterpret_cast<T *>(tensor->DataPtr());
         const T casted_value = scalar.to<T>();
-        std::fill(data, data + tensor->NumElements(), casted_value);
+#pragma omp parallel for simd if (tensor->NumElements() >= 65536)
+        for (int64_t idx = 0; idx < tensor->NumElements(); ++idx) {
+          data[idx] = casted_value;
+        }
       },
       "CPU Fill");
 }

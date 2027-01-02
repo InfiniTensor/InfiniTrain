@@ -22,6 +22,11 @@ class Tensor;
 namespace core {
 class CclImpl;
 class DeviceGuardImpl;
+#if defined(USE_CUDA) && defined(USE_NCCL)
+namespace cuda {
+class HostAllReduce;
+}  // namespace cuda
+#endif
 }  // namespace core
 namespace nn {
 
@@ -158,6 +163,11 @@ class ProcessGroup {
       device_comm_map_;  // device_index : comm
   std::unordered_map<int, core::Stream *>
       device_stream_map_;  // device_index : comm_stream
+
+#if defined(USE_CUDA) && defined(USE_NCCL)
+  mutable std::unique_ptr<core::cuda::HostAllReduce> host_allreduce_;
+  mutable bool host_allreduce_attempted_ = false;
+#endif
 };
 
 class ProcessGroupFactory {

@@ -1,6 +1,8 @@
 #include <stdint.h>
 
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -43,6 +45,30 @@ TEST_P(OptimizerCreationTest, SGDMultiParams) {
   }
   auto optimizer = std::make_shared<optimizers::SGD>(params, 0.01);
   EXPECT_NE(optimizer, nullptr);
+}
+
+TEST_P(OptimizerCreationTest, SGDUpdatesParametersWithMomentumAndWeightDecay) {
+  const auto device = GetDevice();
+  auto param = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                        DataType::kFLOAT32, device);
+  param->Fill(2.0f);
+  param->set_requires_grad(true);
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                       DataType::kFLOAT32, device);
+  auto optimizer = optimizers::SGD(std::vector<std::shared_ptr<Tensor>>{param},
+                                   /*learning_rate=*/0.1f, /*momentum=*/0.9f,
+                                   /*weight_decay=*/0.1f);
+  grad->Fill(3.0f);
+  param->set_grad(grad);
+  optimizer.Step();
+  test::ExpectTensorNear(param, 1.68f, 1e-6f);
+
+  grad->Fill(4.0f);
+  param->set_grad(grad);
+  optimizer.Step();
+  test::ExpectTensorNear(param, 0.9752f, 1e-6f);
+  test::ExpectTensorNear(optimizer.StateDict().at("sgd.momentum.0"), 7.048f,
+                         1e-6f);
 }
 
 TEST_P(OptimizerCreationTest, AdamMultiParams) {

@@ -1,0 +1,11 @@
+# Final clean-/dev/shm 2x RTX 4090 CIFAR-10 DDP scaling summary (all rc=0; epoch 2 counted; OMP_NUM_THREADS=1)
+# Raw log: rtx4090-final-current.log; each point 2 epochs, epoch 1 warmup; /dev/shm 0 after all runs (unlinked HostAllReduce arena)
+section,model,run,per_rank_bs,global_batch,repeats,step_ms_values,median_step_ms,throughput_img_s_per_run,median_throughput_img_s,total_ddp_img_s,speedup_vs_single,peak_mem_mb
+strong,resnet18,single,256,256,3,"41.71 41.85 41.76",41.76,"6138.2 6117.1 6130.4",6130.4,,1.00,3331
+strong,resnet18,ddp_2rank,128,256,3,"23.83 23.88 23.85",23.85,"5370.4 5359.6 5366.6",5366.6,10733.2,1.75,2846
+strong,mobilenetv2,single,128,128,3,"11.73 11.76 11.72",11.73,"10914.9 10884.2 10921.6",10914.9,,1.00,1843
+strong,mobilenetv2,ddp_2rank,64,128,3,"7.99 7.81 7.91",7.91,"8008.2 8197.7 8090.2",8090.2,16180.4,1.48,1962
+weak,resnet18,single,128,128,2,"22.92 22.99",22.95,"5584.5 5568.7",5576.6,,1.00,2191
+weak,resnet18,ddp_2rank,128,256,2,"23.82 23.87",23.84,"5372.9 5362.1",5367.5,10735.0,1.93,2846
+weak,mobilenetv2,single,128,128,3,"11.73 11.76 11.72",11.73,"10914.9 10884.2 10921.6",10914.9,,1.00,1843
+weak,mobilenetv2,ddp_2rank,128,256,2,"12.13 12.19",12.16,"10550.4 10503.4",10526.9,21053.8,1.93,2442

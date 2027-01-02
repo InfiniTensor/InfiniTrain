@@ -1,0 +1,8 @@
+torch,resnet18,bs32,step_ms,10.2410,img_s,3124.7,p10,10.1982,p90,10.4517
+torch,resnet18,bs64,step_ms,16.8853,img_s,3790.3,p10,16.8661,p90,16.9448
+torch,resnet18,bs128,step_ms,30.2053,img_s,4237.7,p10,30.1463,p90,30.4457
+torch,resnet18,bs256,step_ms,57.7802,img_s,4430.6,p10,57.5514,p90,58.6970
+torch,mobilenetv2,bs32,step_ms,5.6762,img_s,5637.5,p10,5.6316,p90,5.7352
+torch,mobilenetv2,bs64,step_ms,7.9281,img_s,8072.6,p10,7.9161,p90,7.9389
+torch,mobilenetv2,bs128,step_ms,13.3442,img_s,9592.2,p10,13.2841,p90,13.3650
+torch,mobilenetv2,bs256,step_ms,24.7065,img_s,10361.7,p10,24.6676,p90,24.7861

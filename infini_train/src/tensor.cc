@@ -12,6 +12,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <vector>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -614,7 +615,22 @@ void Tensor::set_grad(const std::shared_ptr<Tensor> &grad) {
   if (grad) {
     CHECK(grad->GetDevice() == GetDevice());
     CHECK(grad->Dtype() == Dtype());
-    CHECK(grad->Dims() == Dims());
+    if (grad->Dims() != Dims()) {
+      auto format_dims = [](const std::vector<int64_t> &dims) {
+        std::ostringstream ss;
+        ss << "[";
+        for (size_t i = 0; i < dims.size(); ++i) {
+          if (i) {
+            ss << ",";
+          }
+          ss << dims[i];
+        }
+        ss << "]";
+        return ss.str();
+      };
+      LOG(FATAL) << "gradient dims " << format_dims(grad->Dims())
+                 << " do not match tensor dims " << format_dims(Dims());
+    }
     grad_ = grad;
   } else {
     grad_.reset();

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -45,6 +48,10 @@ class DistributedDataParallel : public nn::Module {
 
   void FinishGradSync();
 
+  // Broadcast module buffers from the data-parallel root rank to all ranks.
+  // Called at the start of Forward when `broadcast_buffers` is enabled.
+  void BroadcastBuffers();
+
   DistributedDataParallelConfig ddp_config() const;
 
   const std::vector<std::shared_ptr<ParamAndGradBuffer>> &param_grad_buffers()
@@ -86,6 +93,18 @@ class DistributedDataParallel : public nn::Module {
   std::vector<std::shared_ptr<ParamAndGradBucketGroup>> bucket_groups_;
   std::unordered_map<Tensor *, std::shared_ptr<ParamAndGradBucketGroup>>
       param_to_bucket_group_;
+
+  // Cached contiguous byte buffer used to broadcast all module buffers in one
+  // collective instead of one collective per BatchNorm statistic.
+  struct BroadcastPack {
+    std::vector<std::shared_ptr<Tensor>> buffers;
+    std::vector<int64_t> offsets;
+    std::shared_ptr<Tensor> flat;
+    std::shared_ptr<Tensor> meta;
+    int64_t num_buffers = 0;
+    size_t total_bytes = 0;
+  };
+  BroadcastPack broadcast_pack_;
 };
 
 }  // namespace infini_train::nn::parallel

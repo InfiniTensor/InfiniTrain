@@ -63,6 +63,17 @@ void CudaGuardImpl::InitSingleStream(Device device) {
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
   current_streams[device.index()] = cuda_streams[device.index()].get();
 
+  // Retain freed stream-ordered pool blocks across steps so repeated
+  // cudaMallocAsync/cudaFreeAsync calls do not pay OS page-reclaim overhead.
+  // The CUDA driver automatically trims the pool if memory pressure occurs.
+  cudaMemPool_t pool = nullptr;
+  if (cudaDeviceGetDefaultMemPool(&pool, device.index()) == cudaSuccess &&
+      pool != nullptr) {
+    cuuint64_t threshold = UINT64_MAX;
+    CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                       &threshold));
+  }
+
   CUDA_CHECK(cudaSetDevice(current_device));
 }
 
