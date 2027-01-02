@@ -16,9 +16,11 @@
 
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> ReduceOpForward(
-    const std::shared_ptr<Tensor> &input, const int64_t dim,
+    const std::shared_ptr<Tensor> &input_raw, const int64_t dim,
     const bool keep_dim,
     const std::function<float(const float *, int64_t)> &reduce_fn) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("ReduceOpForward");
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
@@ -54,11 +56,16 @@ std::shared_ptr<Tensor> ReduceOpForward(
 }
 
 std::shared_ptr<Tensor> ReduceOpBackwardMask(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &reduced,
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw,
+    const std::shared_ptr<Tensor> &reduced_raw,
     const std::vector<int64_t> &input_dims, const int64_t dim,
     const bool keep_dim, const std::function<bool(float, float)> &mask_fn) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("ReduceOpBackwardMask");
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("ReduceOpBackwardMask");
+  const auto reduced = reduced_raw->ContiguousForOp("ReduceOpBackwardMask");
   std::vector<int64_t> grad_output_dims = grad_output->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   if (!keep_dim) {
@@ -98,9 +105,11 @@ std::shared_ptr<Tensor> ReduceOpBackwardMask(
 }
 
 std::shared_ptr<Tensor> ReduceOpBackward(
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &grad_output_raw,
     const std::vector<int64_t> &input_dims, const int64_t dim,
     const bool keep_dim, const std::function<float(float, int64_t)> &scale_fn) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("ReduceOpBackward");
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
   CHECK_LT(actual_dim, input_dims.size());

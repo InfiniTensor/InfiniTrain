@@ -14,11 +14,15 @@
 
 namespace infini_train::kernels::cpu {
 
-std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &other) {
+std::shared_ptr<Tensor> MatmulForward(
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &other_raw) {
   /*
   output[*, m, n] = input[*, m, k] * other[*, k, n]
   */
+  // 按线性下标展开，非连续输入先物化（回退路径，Feedback 记录）
+  const auto input = input_raw->ContiguousForOp("MatmulForward");
+  const auto other = other_raw->ContiguousForOp("MatmulForward");
   // TODO(dcj): support broadcast later
   const auto &input_dims = input->Dims();
   const auto &other_dims = other->Dims();
@@ -60,12 +64,15 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> MatmulBackwardInput(
-    const std::shared_ptr<Tensor> &other,
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &other_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw,
     const std::vector<int64_t> &input_dims) {
   /*
   grad_input[*, m, k] = grad_output[*, m, n] * other[*, k, n]^T
   */
+  const auto other = other_raw->ContiguousForOp("MatmulBackwardInput");
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("MatmulBackwardInput");
   const auto &other_dims = other->Dims();
   const auto &grad_output_dims = grad_output->Dims();
 
@@ -104,12 +111,15 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
 }
 
 std::shared_ptr<Tensor> MatmulBackwardOther(
-    const std::shared_ptr<Tensor> &input1,
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &input1_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw,
     const std::vector<int64_t> &other_dims) {
   /*
   grad_other[*, k, n] = input[*, m, k]^T * grad_output[*, m, n]
   */
+  const auto input1 = input1_raw->ContiguousForOp("MatmulBackwardOther");
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("MatmulBackwardOther");
   const auto &input_dims = input1->Dims();
   const auto &grad_output_dims = grad_output->Dims();
 

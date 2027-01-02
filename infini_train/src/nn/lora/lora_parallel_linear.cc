@@ -1,5 +1,6 @@
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -14,6 +15,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/nn/lora/projection_reuse.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/rank.h"
@@ -22,6 +24,35 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::nn::lora {
+namespace {
+thread_local bool reuse_enabled = false;
+thread_local std::size_t reuse_count = 0;
+
+template <class Base, class Constructor>
+Base Projection(const std::shared_ptr<Base> &base, Constructor make_default) {
+  CHECK(base != nullptr);
+  if (!reuse_enabled) return make_default();
+  const auto &w = base->parameter(Base::kParamWeightName);
+  CHECK(w && w->Dtype() == DataType::kBFLOAT16 &&
+        w->GetDevice().IsPrivateUse1());
+  CHECK(w->IsContiguous() && !w->grad() && !w->grad_fn() &&
+        w->Dims().size() == 2);
+  CHECK_EQ(parallel::global::GetTensorParallelSize(), 1);
+  ++reuse_count;
+  // Keep the real partition metadata and the very same weight and bias.
+  return *base;
+}
+}  // namespace
+
+ProjectionReuse::ProjectionReuse(bool enabled) : enabled_(enabled) {
+  CHECK(!reuse_enabled);
+  reuse_enabled = enabled;
+  reuse_count = 0;
+}
+ProjectionReuse::~ProjectionReuse() { reuse_enabled = false; }
+std::size_t ProjectionReuse::Count() const {
+  return enabled_ ? reuse_count : 0;
+}
 
 // ============================================================================
 // LoRAColumnParallelLinear Implementation
@@ -65,20 +96,35 @@ LoRAColumnParallelLinear::LoRAColumnParallelLinear(
 LoRAColumnParallelLinear::LoRAColumnParallelLinear(
     std::shared_ptr<parallel::ColumnParallelLinear> base_module,
     const LoRAConfig &config)
-    : ColumnParallelLinear(
-          base_module
-              ->parameter(parallel::ColumnParallelLinear::kParamWeightName)
-              ->Dims()[1],
-          base_module
-                  ->parameter(parallel::ColumnParallelLinear::kParamWeightName)
-                  ->Dims()[0] *
-              parallel::global::GetTensorParallelSize(),
-          base_module->bias(), base_module->gather_output(),
-          base_module->input_is_parallel(), base_module->skip_bias_add(),
-          base_module->sequence_parallel(),
-          base_module->disable_tp_comm_pipeline()),
+    : ColumnParallelLinear(Projection(
+          base_module,
+          [&] {
+            return parallel::ColumnParallelLinear(
+                base_module
+                    ->parameter(
+                        parallel::ColumnParallelLinear::kParamWeightName)
+                    ->Dims()[1],
+                base_module
+                        ->parameter(
+                            parallel::ColumnParallelLinear::kParamWeightName)
+                        ->Dims()[0] *
+                    parallel::global::GetTensorParallelSize(),
+                base_module->bias(), base_module->gather_output(),
+                base_module->input_is_parallel(), base_module->skip_bias_add(),
+                base_module->sequence_parallel(),
+                base_module->disable_tp_comm_pipeline());
+          })),
       config_(config) {
   CHECK(base_module != nullptr) << "base_module cannot be null";
+
+  if (reuse_enabled) {
+    CHECK(modules_.empty() && buffers_.empty());
+    CHECK(forward_pre_hooks_.empty() && forward_post_hooks_.empty());
+    CHECK(backward_pre_hooks_.empty() && backward_post_hooks_.empty());
+    CHECK_EQ(parameters_.size(), base_module->bias() ? 2u : 1u);
+    CHECK_EQ(parameters_.at(kParamWeightName).get(),
+             base_module->parameter(kParamWeightName).get());
+  }
 
   // Get device from base module
   device_ = base_module->parameter(kParamWeightName)->GetDevice();
@@ -346,17 +392,33 @@ LoRARowParallelLinear::LoRARowParallelLinear(
 LoRARowParallelLinear::LoRARowParallelLinear(
     std::shared_ptr<parallel::RowParallelLinear> base_module,
     const LoRAConfig &config)
-    : RowParallelLinear(
-          base_module->parameter(parallel::RowParallelLinear::kParamWeightName)
-                  ->Dims()[1] *
-              parallel::global::GetTensorParallelSize(),
-          base_module->parameter(parallel::RowParallelLinear::kParamWeightName)
-              ->Dims()[0],
-          base_module->bias(), base_module->reduce_output(),
-          base_module->input_is_parallel(), base_module->skip_bias_add(),
-          base_module->sequence_parallel()),
+    : RowParallelLinear(Projection(
+          base_module,
+          [&] {
+            return parallel::RowParallelLinear(
+                base_module
+                        ->parameter(
+                            parallel::RowParallelLinear::kParamWeightName)
+                        ->Dims()[1] *
+                    parallel::global::GetTensorParallelSize(),
+                base_module
+                    ->parameter(parallel::RowParallelLinear::kParamWeightName)
+                    ->Dims()[0],
+                base_module->bias(), base_module->reduce_output(),
+                base_module->input_is_parallel(), base_module->skip_bias_add(),
+                base_module->sequence_parallel());
+          })),
       config_(config) {
   CHECK(base_module != nullptr) << "base_module cannot be null";
+
+  if (reuse_enabled) {
+    CHECK(modules_.empty() && buffers_.empty());
+    CHECK(forward_pre_hooks_.empty() && forward_post_hooks_.empty());
+    CHECK(backward_pre_hooks_.empty() && backward_post_hooks_.empty());
+    CHECK_EQ(parameters_.size(), base_module->bias() ? 2u : 1u);
+    CHECK_EQ(parameters_.at(kParamWeightName).get(),
+             base_module->parameter(kParamWeightName).get());
+  }
 
   // Get device from base module
   device_ = base_module->parameter(kParamWeightName)->GetDevice();

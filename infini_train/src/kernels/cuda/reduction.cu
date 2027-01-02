@@ -124,9 +124,11 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
 
 // Common forward implementation for reduce ops
 template <typename ReduceFunc, template <typename> class FinalizeOp>
-std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
-                                        const int64_t dim,
-                                        const bool keep_dim) {
+std::shared_ptr<Tensor> ReduceOpForward(
+    const std::shared_ptr<Tensor> &input_raw, const int64_t dim,
+    const bool keep_dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("ReduceOpForward");
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
@@ -175,11 +177,17 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
 
 // Common backward implementation for reduce ops
 std::shared_ptr<Tensor> ReduceOpBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &reduced,
+    const std::shared_ptr<Tensor> &grad_output_raw,
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &reduced_raw,
     const std::vector<int64_t> &input_dims, const int64_t dim, bool keep_dim,
     bool is_mean, bool is_masked) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("ReduceOpBackward");
+  const auto input =
+      input_raw ? input_raw->ContiguousForOp("ReduceOpBackward") : nullptr;
+  const auto reduced =
+      reduced_raw ? reduced_raw->ContiguousForOp("ReduceOpBackward") : nullptr;
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
   CHECK_LT(actual_dim, input_dims.size());

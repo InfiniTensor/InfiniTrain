@@ -42,9 +42,12 @@ __global__ void GatherForwardKernel(
   output[out_idx] = input[in_linear];
 }
 
-std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &index,
+std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input_raw,
+                                      const std::shared_ptr<Tensor> &index_raw,
                                       int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("GatherForward");
+  const auto index = index_raw->ContiguousForOp("GatherForward");
   const auto &in_dims = input->Dims();
   const auto &idx_dims = index->Dims();
   CHECK_EQ(in_dims.size(), idx_dims.size());
@@ -159,9 +162,12 @@ __global__ void GatherBackwardKernel(
 }
 
 std::shared_ptr<Tensor> GatherBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &index, int64_t dim,
+    const std::shared_ptr<Tensor> &grad_output_raw,
+    const std::shared_ptr<Tensor> &index_raw, int64_t dim,
     const std::vector<int64_t> &input_dims) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("GatherBackward");
+  const auto index = index_raw->ContiguousForOp("GatherBackward");
   const auto &in_dims = input_dims;
   const auto &idx_dims = index->Dims();
   CHECK_EQ(in_dims.size(), idx_dims.size());

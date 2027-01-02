@@ -17,7 +17,13 @@
 
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> StackForward(
-    const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
+    const std::vector<std::shared_ptr<Tensor>> &inputs_raw, int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  std::vector<std::shared_ptr<Tensor>> inputs;
+  inputs.reserve(inputs_raw.size());
+  for (const auto &input_raw : inputs_raw) {
+    inputs.push_back(input_raw->ContiguousForOp("StackForward"));
+  }
   CHECK(!inputs.empty());
 
   const auto &base_dims = inputs[0]->Dims();
@@ -61,7 +67,9 @@ std::shared_ptr<Tensor> StackForward(
 
 std::vector<std::shared_ptr<Tensor>> StackBackward(
     const std::vector<int64_t> &input_dims, int64_t dim,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("StackBackward");
   const auto &grad_dims = grad_output->Dims();
   int64_t actual_dim = dim < 0 ? dim + grad_dims.size() : dim;
   CHECK_GE(actual_dim, 0);

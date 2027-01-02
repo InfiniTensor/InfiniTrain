@@ -56,7 +56,10 @@ __global__ void SwiGLUBackwardKernel(T *__restrict__ grad_input,
 
 }  // namespace
 
-std::shared_ptr<Tensor> SwiGLUForward(const std::shared_ptr<Tensor> &input) {
+std::shared_ptr<Tensor> SwiGLUForward(
+    const std::shared_ptr<Tensor> &input_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SwiGLUForward");
   CHECK(input->IsContiguous());
   auto output_dims = input->Dims();
   CHECK_GT(output_dims.size(), 0);
@@ -96,8 +99,11 @@ std::shared_ptr<Tensor> SwiGLUForward(const std::shared_ptr<Tensor> &input) {
 }
 
 std::shared_ptr<Tensor> SwiGLUBackward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SwiGLUBackward");
+  const auto grad_output = grad_output_raw->ContiguousForOp("SwiGLUBackward");
   CHECK(input->IsContiguous());
   CHECK(grad_output->IsContiguous());
   CHECK_GT(input->Dims().size(), 0);

@@ -1,0 +1,186 @@
+// Optional MACA kernels for deterministic dense gradients. The provider
+// keeps the original kernels registered for unsupported shapes and dtypes.
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <vector>
+
+#include <cub/device/device_radix_sort.cuh>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "common/common_maca.h"
+#include "runtime/maca_runtime_common.h"
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::ordered {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using Dims = std::vector<int64_t>;
+
+mcStream_t Stream(Device device) {
+  auto *stream = dynamic_cast<core::maca::MacaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  CHECK(stream != nullptr);
+  return stream->maca_stream();
+}
+
+// An explicit position in the low half makes all keys unique, even if the
+// radix implementation changes the relative order of equal keys.
+__global__ void Encode(const int64_t *ids, uint64_t *keys, int count,
+                       int vocab) {
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += blockDim.x * gridDim.x) {
+    int64_t id = ids[i];
+    uint64_t row = id >= 0 && id < vocab ? id : vocab;
+    keys[i] = (row << 32) | static_cast<uint32_t>(i);
+  }
+}
+
+__global__ void AccumulateRows(const uint64_t *keys, const float *values,
+                               float *result, int count, int vocab,
+                               int64_t width) {
+  for (int64_t i = blockIdx.x; i < count; i += gridDim.x) {
+    const uint64_t row = keys[i] >> 32;
+    if (row >= vocab || (i && (keys[i - 1] >> 32) == row)) continue;
+    // Each (row, channel) has one writer. Index invalid rows like the original
+    // MACA kernel by skipping them. Do not issue floating-point atomics.
+    for (int64_t c = threadIdx.x; c < width; c += blockDim.x) {
+      float value = 0;
+      for (int64_t j = i; j < count && (keys[j] >> 32) == row; ++j) {
+        int64_t position = static_cast<uint32_t>(keys[j]);
+        value += values[position * width + c];
+      }
+      result[row * width + c] = value;
+    }
+  }
+}
+
+Ptr OrderedEmbedding(Ptr ids, Dims shape, Ptr dy) {
+  CHECK_EQ(shape.size(), 2);
+  CHECK_GE(shape[0], 0);
+  CHECK_GE(shape[1], 0);
+  CHECK_LE(shape[0], std::numeric_limits<int>::max());
+  CHECK_LE(ids->NumElements(), std::numeric_limits<int>::max());
+  CHECK(ids->Dtype() == DataType::kINT64 && dy->Dtype() == DataType::kFLOAT32);
+  CHECK(ids->IsContiguous() && dy->IsContiguous());
+  const auto device = dy->GetDevice();
+  CHECK(ids->GetDevice() == device);
+  core::DeviceGuard guard(device);
+  auto expected = ids->Dims();
+  expected.push_back(shape[1]);
+  CHECK(expected == dy->Dims());
+  auto result = std::make_shared<Tensor>(shape, dy->Dtype(), device);
+  if (!result->NumElements()) return result;
+  auto stream = Stream(device);
+  MACA_CHECK(
+      mcMemsetAsync(result->DataPtr(), 0, result->SizeInBytes(), stream));
+  if (!ids->NumElements()) return result;
+  const int count = static_cast<int>(ids->NumElements());
+  const int vocab = static_cast<int>(shape[0]);
+  Tensor keys({count}, DataType::kUINT64, device);
+  Tensor sorted({count}, DataType::kUINT64, device);
+  auto *k = static_cast<uint64_t *>(keys.DataPtr());
+  auto *s = static_cast<uint64_t *>(sorted.DataPtr());
+  Encode<<<std::min(65535, 1 + (count - 1) / 256), 256, 0, stream>>>(
+      static_cast<const int64_t *>(ids->DataPtr()), k, count, vocab);
+  MACA_CHECK(mcGetLastError());
+  // Include the sentinel for invalid token IDs. Skip unused high bits.
+  int bits = 32;
+  for (int v = vocab; v; v >>= 1) ++bits;
+  size_t bytes = 0;
+  MACA_CHECK(cub::DeviceRadixSort::SortKeys(nullptr, bytes, k, s, count, 0,
+                                            bits, stream));
+  CHECK_LE(bytes, static_cast<size_t>(std::numeric_limits<int64_t>::max()));
+  Tensor scratch({static_cast<int64_t>(std::max<size_t>(bytes, 1))},
+                 DataType::kUINT8, device);
+  MACA_CHECK(cub::DeviceRadixSort::SortKeys(scratch.DataPtr(), bytes, k, s,
+                                            count, 0, bits, stream));
+  AccumulateRows<<<std::min(count, 65535), 256, 0, stream>>>(
+      s, static_cast<const float *>(dy->DataPtr()),
+      static_cast<float *>(result->DataPtr()), count, vocab, shape[1]);
+  MACA_CHECK(mcGetLastError());
+  return result;
+}
+
+// Each tile covers a fixed interval of the contraction dimension. All terms
+// use double precision until the single final cast to float. This is intended
+// for narrow FP32 gates, not wide dense projections.
+constexpr int kTile = 64;
+__global__ void Partial(const float *x, const float *dy, double *out,
+                        int64_t rows, int64_t in, int64_t width,
+                        int64_t groups) {
+  for (int64_t index = blockIdx.x * blockDim.x + threadIdx.x;
+       index < groups * width * in; index += gridDim.x * blockDim.x) {
+    const auto c = index % in;
+    const auto d = (index / in) % width;
+    const auto start = index / (in * width) * kTile;
+    double sum = 0;
+    for (int64_t r = start; r < rows && r < start + kTile; ++r)
+      sum += static_cast<double>(x[r * in + c]) *
+             static_cast<double>(dy[r * width + d]);
+    out[index] = sum;
+  }
+}
+
+__global__ void Finish(const double *partial, float *out, int64_t elements,
+                       int64_t groups) {
+  for (int64_t index = blockIdx.x * blockDim.x + threadIdx.x; index < elements;
+       index += gridDim.x * blockDim.x) {
+    double value = 0;
+    for (int64_t g = 0; g < groups; ++g) value += partial[g * elements + index];
+    out[index] = static_cast<float>(value);
+  }
+}
+
+Ptr AccurateGate(Ptr x, Ptr dy, bool transpose, int64_t in, int64_t width) {
+  CHECK(transpose && in > 0 && width > 0 && width <= 16);
+  const auto device = dy->GetDevice();
+  core::DeviceGuard guard(device);
+  CHECK(x->GetDevice() == device && x->Dtype() == DataType::kFLOAT32 &&
+        dy->Dtype() == DataType::kFLOAT32);
+  CHECK(x->IsContiguous() && dy->IsContiguous());
+  CHECK_GE(x->Dims().size(), 2);
+  CHECK_GE(dy->Dims().size(), 2);
+  CHECK_EQ(x->Dims().back(), in);
+  CHECK_EQ(dy->Dims().back(), width);
+  const int64_t rows = x->NumElements() / in;
+  CHECK_EQ(rows, dy->NumElements() / width);
+  const auto groups = (rows + kTile - 1) / kTile;
+  auto result =
+      std::make_shared<Tensor>(Dims{width, in}, DataType::kFLOAT32, device);
+  auto stream = Stream(device);
+  if (!rows) {
+    MACA_CHECK(
+        mcMemsetAsync(result->DataPtr(), 0, result->SizeInBytes(), stream));
+    return result;
+  }
+  CHECK_LE(groups, (32LL << 20) / 8 / in / width);
+  Tensor partial({groups, width, in}, DataType::kFLOAT64, device);
+  auto *part = static_cast<double *>(partial.DataPtr());
+  auto blocks = [](size_t n) {
+    return static_cast<int>(std::min<size_t>(65535, (n + 255) / 256));
+  };
+  Partial<<<blocks(partial.NumElements()), 256, 0, stream>>>(
+      static_cast<const float *>(x->DataPtr()),
+      static_cast<const float *>(dy->DataPtr()), part, rows, in, width, groups);
+  MACA_CHECK(mcGetLastError());
+  Finish<<<blocks(result->NumElements()), 256, 0, stream>>>(
+      part, static_cast<float *>(result->DataPtr()), in * width, groups);
+  MACA_CHECK(mcGetLastError());
+  return result;
+}
+}  // namespace
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OrderedEmbeddingBackward,
+                OrderedEmbedding)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AccurateGateBackward,
+                AccurateGate)
+}  // namespace infini_train::kernels::ordered

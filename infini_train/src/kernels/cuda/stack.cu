@@ -7,8 +7,10 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/common/cuda/strided_index.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
@@ -34,7 +36,13 @@ __global__ void StackForwardKernel(const T **inputs, T *output, int64_t N,
 }
 
 std::shared_ptr<Tensor> StackForward(
-    const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
+    const std::vector<std::shared_ptr<Tensor>> &inputs_raw, int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  std::vector<std::shared_ptr<Tensor>> inputs;
+  inputs.reserve(inputs_raw.size());
+  for (const auto &input_raw : inputs_raw) {
+    inputs.push_back(input_raw->ContiguousForOp("StackForward"));
+  }
   CHECK(!inputs.empty());
 
   const auto &base_dims = inputs[0]->Dims();
@@ -115,15 +123,38 @@ __global__ void StackBackwardKernel(const T *grad_output, T **grad_inputs,
   }
 }
 
+// Two outputs can be passed directly, without allocating a device pointer
+// table. Each thread reads the pair from the original strided gradient.
+template <typename T>
+__global__ void UnstackPairKernel(const T *src, T *left, T *right,
+                                  common::cuda::StridedMeta meta,
+                                  int64_t pair_stride, int64_t count) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    const auto offset = common::cuda::StridedOffset(idx, meta);
+    left[idx] = src[offset];
+    right[idx] = src[offset + pair_stride];
+  }
+}
+
 std::vector<std::shared_ptr<Tensor>> StackBackward(
     const std::vector<int64_t> &input_dims, int64_t dim,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &grad_output_raw) {
   if (dim < 0) {
     dim += input_dims.size() + 1;
   }
-  const int64_t num_inputs = grad_output->Dims()[dim];
+  CHECK_GE(dim, 0);
+  CHECK_LE(dim, input_dims.size());
+  const int64_t num_inputs = grad_output_raw->Dims()[dim];
+  const bool strided_pair = num_inputs == 2 &&
+                            !grad_output_raw->IsContiguous() &&
+                            input_dims.size() <= common::cuda::kMaxStridedDims;
+  const auto grad_output =
+      strided_pair ? grad_output_raw
+                   : grad_output_raw->ContiguousForOp("StackBackward");
   std::vector<int64_t> base_dims = grad_output->Dims();
   base_dims.erase(base_dims.begin() + dim);
+  CHECK(base_dims == input_dims);
 
   auto dtype = grad_output->Dtype();
   std::vector<std::shared_ptr<Tensor>> grads;
@@ -147,6 +178,29 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
                            ->cuda_stream();
 
   int64_t total = N * num_inputs * D;
+  if (total == 0) {
+    return grads;
+  }
+  if (strided_pair) {
+    feedback::StrideFeedback::Instance().Record(
+        "StackBackward", feedback::StrideSupport::kNative);
+    auto strides = grad_output->Strides();
+    const auto pair_stride = strides[dim];
+    strides.erase(strides.begin() + dim);
+    const auto meta = common::cuda::MakeStridedMeta(base_dims, strides);
+    const int64_t count = total / 2;
+    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          UnstackPairKernel<<<(count + 255) / 256, 256, 0, stream>>>(
+              static_cast<const T *>(grad_output->DataPtr()),
+              static_cast<T *>(grads[0]->DataPtr()),
+              static_cast<T *>(grads[1]->DataPtr()), meta, pair_stride, count);
+        },
+        "CUDA StackBackward pair");
+    CUDA_CHECK(cudaGetLastError());
+    return grads;
+  }
   int threads_per_block = 256;
   int num_blocks = (total + threads_per_block - 1) / threads_per_block;
 

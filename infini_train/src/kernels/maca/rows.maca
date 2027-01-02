@@ -1,0 +1,303 @@
+// MACA consumers for strided row casts and grouped-query attention.
+// Registration is per operation. Dense-only kernels keep their packing.
+#include <stdint.h>
+
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <vector>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
+#include "infini_train/include/tensor.h"
+
+#include "common/common_maca.h"
+#include "common/kernel_helper.cuh"
+#include "runtime/maca_runtime_common.h"
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::maca_stride {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+struct Layout {
+  int64_t batches, heads, time, width, copies;
+  int64_t batch_stride, head_stride, copy_stride, time_stride, width_stride;
+};
+
+int Blocks(int64_t n, int threads = 1) {
+  return static_cast<int>(std::min<int64_t>(1 + (n - 1) / threads, 65535));
+}
+
+auto ActiveStream(Device device) {
+  auto *stream = dynamic_cast<core::maca::MacaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  CHECK(stream != nullptr);
+  return stream->maca_stream();
+}
+
+void Native(const char *op, const char *mode, const Tensor &input) {
+  auto &stats = feedback::StrideFeedback::Instance();
+  if (stats.enabled()) {
+    stats.Record(op, feedback::StrideSupport::kNative, mode,
+                 feedback::DescribeLayout(input));
+  }
+}
+
+// One thread reads one source element. Broadcast or sliced input rows can
+// share addresses. Output rows (including all repeats) are disjoint.
+template <typename T, typename U, bool repeat>
+__global__ void ReadRows(const T *src, U *dst, Layout l) {
+  const int64_t size = l.time * l.width;
+  for (int64_t b = blockIdx.z; b < l.batches; b += gridDim.z) {
+    for (int64_t h = blockIdx.y; h < l.heads; h += gridDim.y) {
+      const auto *input = src + b * l.batch_stride + h * l.head_stride;
+      auto *output = dst + ((b * l.heads + h) * l.copies) * size;
+      for (int64_t i =
+               static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+           i < size; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t t = i / l.width;
+        const auto x = input[t * l.time_stride + i - t * l.width];
+        if constexpr (repeat) {
+          for (int64_t r = 0; r < l.copies; ++r) {
+            output[r * size + i] = x;
+          }
+        } else {
+          output[i] = common::maca::Cast<U>(x);
+        }
+      }
+    }
+  }
+}
+
+constexpr int kTile = 32;
+constexpr int kRows = 8;
+
+// Read contiguous time lanes. For a repeat gradient, reduce in the
+// original dtype and order. A standalone transpose-cast performs no add.
+template <typename T, typename U, bool reduce>
+__global__ void ReadTile(const T *src, U *dst, Layout l) {
+  __shared__ float tile[kTile][kTile + 1];
+  for (int64_t outer = blockIdx.z; outer < l.batches * l.heads;
+       outer += gridDim.z) {
+    const auto *base = src + (outer / l.heads) * l.batch_stride +
+                       (outer % l.heads) * l.head_stride;
+    auto *output = dst + outer * l.time * l.width;
+    for (int64_t t0 = blockIdx.x * kTile; t0 < l.time;
+         t0 += gridDim.x * kTile) {
+      for (int64_t w0 = blockIdx.y * kTile; w0 < l.width;
+           w0 += gridDim.y * kTile) {
+        const int64_t t = t0 + threadIdx.x;
+        for (int j = threadIdx.y; j < kTile; j += kRows) {
+          const int64_t w = w0 + j;
+          if (t < l.time && w < l.width) {
+            const auto *lane = base + w * l.width_stride + t;
+            if constexpr (reduce) {
+              T sum = T(0);
+              for (int64_t r = 0; r < l.copies; ++r) {
+                sum += lane[r * l.copy_stride];
+              }
+              // Widen once after the last BF16 addition for shared storage.
+              tile[j][threadIdx.x] = common::maca::Cast<float>(sum);
+            } else {
+              tile[j][threadIdx.x] = common::maca::Cast<float>(*lane);
+            }
+          }
+        }
+        __syncthreads();
+        const int64_t w = w0 + threadIdx.x;
+        for (int j = threadIdx.y; j < kTile; j += kRows) {
+          if (w < l.width && t0 + j < l.time) {
+            output[(t0 + j) * l.width + w] =
+                common::maca::Cast<U>(tile[threadIdx.x][j]);
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+}
+
+template <typename T>
+struct HeadPart {
+  const T *ptr;
+  int64_t heads, batch_stride, time_stride, head_stride;
+};
+
+// A single write per output component, even when a saved gradient is a
+// transposed, offset or expanded view. Distinct parts may share storage.
+template <typename T>
+__global__ void JoinRows(HeadPart<T> q, HeadPart<T> k, HeadPart<T> v,
+                         int64_t batches, int64_t time, int64_t width, T *out) {
+  const int64_t row = (q.heads + k.heads + v.heads) * width;
+  for (int64_t b = blockIdx.z; b < batches; b += gridDim.z) {
+    for (int64_t t = blockIdx.y; t < time; t += gridDim.y) {
+      auto *dst = out + (b * time + t) * row;
+      for (int64_t i =
+               static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+           i < row; i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int64_t head = i / width;
+        const int64_t h = head < q.heads             ? head
+                          : head < q.heads + k.heads ? head - q.heads
+                                                     : head - q.heads - k.heads;
+        const auto &piece = head < q.heads             ? q
+                            : head < q.heads + k.heads ? k
+                                                       : v;
+        dst[i] = piece.ptr[b * piece.batch_stride + t * piece.time_stride +
+                           h * piece.head_stride + (i - head * width)];
+      }
+    }
+  }
+}
+}  // namespace
+
+Ptr JoinHeads(std::vector<Ptr> parts) {
+  CHECK_EQ(parts.size(), 3);
+  for (const auto &p : parts) CHECK(p != nullptr);
+  const auto dtype = parts[0]->Dtype();
+  const auto device = parts[0]->GetDevice();
+  CHECK(device.IsPrivateUse1());
+  core::DeviceGuard guard(device);
+  auto dims = parts[0]->Dims();
+  CHECK_EQ(dims.size(), 4);
+  dims[2] = 0;
+  int64_t total = 0;
+  for (const auto &p : parts) {
+    CHECK(p->GetDevice() == device && p->Dtype() == dtype);
+    const auto &shape = p->Dims();
+    CHECK_EQ(shape.size(), 4);
+    CHECK(shape[0] == dims[0] && shape[1] == dims[1] && shape[3] == dims[3]);
+    CHECK_EQ(p->Strides().back(), 1);
+    CHECK_GT(p->NumElements(), 0);
+    CHECK_LE(p->NumElements(), std::numeric_limits<int64_t>::max() - total);
+    total += p->NumElements();
+    dims[2] += shape[2];
+  }
+  auto result = std::make_shared<Tensor>(dims, dtype, device);
+  constexpr int kThreads = 256;
+  const dim3 grid(Blocks(dims[2] * dims[3], kThreads), Blocks(dims[1]),
+                  Blocks(dims[0]));
+  auto stream = ActiveStream(device);
+  auto launch = [&]<typename T>() {
+    const auto part = [](const Ptr &p) {
+      const auto &s = p->Strides();
+      return HeadPart<T>{static_cast<const T *>(p->DataPtr()), p->Dims()[2],
+                         s[0], s[1], s[2]};
+    };
+    JoinRows<<<grid, kThreads, 0, stream>>>(
+        part(parts[0]), part(parts[1]), part(parts[2]), dims[0], dims[1],
+        dims[3], static_cast<T *>(result->DataPtr()));
+  };
+  if (dtype == DataType::kBFLOAT16) {
+    launch.template operator()<__maca_bfloat16>();
+  } else {
+    CHECK(dtype == DataType::kFLOAT32);
+    launch.template operator()<float>();
+  }
+  MACA_CHECK(mcGetLastError());
+  for (const auto &p : parts)
+    Native("ConcatForward", "strided joined head gradients", *p);
+  return result;
+}
+
+template <bool tiled>
+Ptr CastRows(Ptr input, DataType target) {
+  const auto device = input->GetDevice();
+  const auto &dims = input->Dims();
+  const auto &s = input->Strides();
+  CHECK(device.IsPrivateUse1());
+  CHECK_EQ(dims.size(), 4);
+  CHECK_EQ(s[tiled ? 2 : 3], 1);
+  CHECK_GT(input->NumElements(), 0);
+  auto result = std::make_shared<Tensor>(dims, target, device);
+  const Layout layout{dims[0], dims[1], dims[2], dims[3], 1,
+                      s[0],    s[1],    0,       s[2],    s[3]};
+  auto stream = ActiveStream(device);
+  auto launch = [&]<typename T, typename U>() {
+    const T *src = static_cast<const T *>(input->DataPtr());
+    U *dst = static_cast<U *>(result->DataPtr());
+    if constexpr (tiled) {
+      const dim3 grid(Blocks(dims[2], kTile), Blocks(dims[3], kTile),
+                      Blocks(dims[0] * dims[1]));
+      const dim3 block(kTile, kRows);
+      ReadTile<T, U, false><<<grid, block, 0, stream>>>(src, dst, layout);
+    } else {
+      constexpr int kThreads = 256;
+      const dim3 grid(Blocks(dims[2] * dims[3], kThreads), Blocks(dims[1]),
+                      Blocks(dims[0]));
+      ReadRows<T, U, false><<<grid, kThreads, 0, stream>>>(src, dst, layout);
+    }
+  };
+  if (target == DataType::kFLOAT32) {
+    CHECK(input->Dtype() == DataType::kBFLOAT16);
+    launch.template operator()<__maca_bfloat16, float>();
+  } else {
+    CHECK(input->Dtype() == DataType::kFLOAT32 &&
+          target == DataType::kBFLOAT16);
+    launch.template operator()<float, __maca_bfloat16>();
+  }
+  MACA_CHECK(mcGetLastError());
+  Native("Cast", tiled ? "strided tile cast" : "strided row cast", *input);
+  return result;
+}
+
+Ptr RepeatRows(Ptr input, int64_t repeat, bool backward) {
+  auto dims = input->Dims();
+  const auto &s = input->Strides();
+  const auto device = input->GetDevice();
+  CHECK(device.IsPrivateUse1());
+  CHECK_EQ(dims.size(), 5);
+  CHECK_GT(input->NumElements(), 0);
+  CHECK_GE(repeat, 2);
+  CHECK_LE(repeat, 16);
+  CHECK_EQ(dims[2], backward ? repeat : 1);
+  CHECK_EQ(s[backward ? 3 : 4], 1);
+  if (!backward) {
+    CHECK_LE(input->NumElements(),
+             std::numeric_limits<int64_t>::max() / repeat);
+  }
+  dims[2] = backward ? 1 : repeat;
+  auto result = std::make_shared<Tensor>(dims, input->Dtype(), device);
+  const Layout layout{dims[0], dims[1], dims[3], dims[4], repeat,
+                      s[0],    s[1],    s[2],    s[3],    s[4]};
+  auto stream = ActiveStream(device);
+  auto launch = [&]<typename T>() {
+    const auto *src = static_cast<const T *>(input->DataPtr());
+    auto *dst = static_cast<T *>(result->DataPtr());
+    if (backward) {
+      const dim3 grid(Blocks(dims[3], kTile), Blocks(dims[4], kTile),
+                      Blocks(dims[0] * dims[1]));
+      const dim3 block(kTile, kRows);
+      ReadTile<T, T, true><<<grid, block, 0, stream>>>(src, dst, layout);
+    } else {
+      constexpr int kThreads = 256;
+      const dim3 grid(Blocks(dims[3] * dims[4], kThreads), Blocks(dims[1]),
+                      Blocks(dims[0]));
+      ReadRows<T, T, true><<<grid, kThreads, 0, stream>>>(src, dst, layout);
+    }
+  };
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    launch.template operator()<__maca_bfloat16>();
+  } else {
+    CHECK(input->Dtype() == DataType::kFLOAT32);
+    launch.template operator()<float>();
+  }
+  MACA_CHECK(mcGetLastError());
+  Native(backward ? "RepeatInterleaveBackward" : "RepeatInterleaveForward",
+         backward ? "strided ordered reduction" : "strided row repeat", *input);
+  return result;
+}
+}  // namespace infini_train::kernels::maca_stride
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, StridedCastRows,
+                infini_train::kernels::maca_stride::CastRows<false>)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1, StridedCastTile,
+                infini_train::kernels::maca_stride::CastRows<true>)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1,
+                StridedJoinHeads, infini_train::kernels::maca_stride::JoinHeads)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1,
+                StridedRepeatRows,
+                infini_train::kernels::maca_stride::RepeatRows)

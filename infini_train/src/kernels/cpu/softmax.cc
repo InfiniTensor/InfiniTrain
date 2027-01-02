@@ -9,8 +9,10 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
-std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input_raw,
                                        int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SoftmaxForward");
   dim = dim < 0 ? input->Dims().size() + dim : dim;
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
@@ -58,8 +60,11 @@ std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> SoftmaxBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &output, int64_t dim) {
+    const std::shared_ptr<Tensor> &grad_output_raw,
+    const std::shared_ptr<Tensor> &output_raw, int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("SoftmaxBackward");
+  const auto output = output_raw->ContiguousForOp("SoftmaxBackward");
   dim = dim < 0 ? output->Dims().size() + dim : dim;
   auto grad_input = std::make_shared<Tensor>(output->Dims(), output->Dtype(),
                                              output->GetDevice());

@@ -1,8 +1,7 @@
-#include <stddef.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <functional>
 #include <iostream>
@@ -11,6 +10,9 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS
@@ -21,6 +23,8 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/nn/lora/lora_config.h"
+#include "infini_train/include/nn/lora/lora_utils.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 
@@ -28,6 +32,10 @@
 // a vendor dependency to the upstream example.
 #ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_HEADER
 #include INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_HEADER
+#endif
+
+#ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS
+#include "infini_train/include/feedback.h"
 #endif
 
 #include "infini_train/include/autocast.h"
@@ -62,6 +70,15 @@
 // I/O
 DEFINE_string(input_bin, "", "input .bin to train on");
 DEFINE_string(llmc_filepath, "", "llmc model file path to load from");
+// Optional single-rank low-rank adaptation of the attention QKV projection.
+DEFINE_int32(lora_rank, 0, "LoRA rank, zero keeps normal training");
+DEFINE_double(lora_alpha, 16.0, "LoRA scaling numerator");
+DEFINE_string(lora_load_path, "", "Input adapter weights");
+DEFINE_string(lora_initial_path, "",
+              "Save the pre-training adapter for comparison");
+DEFINE_string(lora_save_path, "", "Output adapter weights");
+DEFINE_bool(lora_verify_frozen, false,
+            "Compare frozen parameters with a host snapshot");
 // token layout for each step of the optimization
 DEFINE_uint32(micro_batch_size, 4, "batch size, in units of #batch dimensions");
 DEFINE_uint32(global_batch_size, 4,
@@ -184,6 +201,43 @@ void Train(const nn::parallel::Rank &rank) {
   }
   model->To(device);
 
+  const bool lora = FLAGS_lora_rank > 0;
+  CHECK_GE(FLAGS_lora_rank, 0);
+  CHECK(lora || (FLAGS_lora_load_path.empty() && FLAGS_lora_save_path.empty() &&
+                 FLAGS_lora_initial_path.empty() && !FLAGS_lora_verify_frozen));
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> frozen;
+  if (lora) {
+    CHECK(!rank.IsParallel() && FLAGS_zero_stage == 0)
+        << "LoRA requires a single rank and ZeRO-0";
+    CHECK_GT(FLAGS_lora_alpha, 0.0);
+    CHECK(FLAGS_lora_save_path.empty() ||
+          (FLAGS_lora_save_path != FLAGS_lora_load_path &&
+           FLAGS_lora_save_path != FLAGS_lora_initial_path));
+    CHECK(FLAGS_lora_initial_path.empty() ||
+          FLAGS_lora_initial_path != FLAGS_lora_load_path);
+    if (FLAGS_lora_verify_frozen) {
+      // Snapshot named parameters, including the routing and expert weights,
+      // before inserting the adapters. Do not keep any device snapshots.
+      for (const auto &[name, p] : model->NamedParameters()) {
+        auto cpu = std::make_shared<Tensor>(p->To(Device()));
+        core::GetDeviceGuardImpl(p->GetDevice().type())
+            ->SynchronizeDevice(p->GetDevice());
+        if (cpu->DataPtr() == p->DataPtr()) cpu = cpu->CopiedContiguous();
+        frozen.emplace(name, std::move(cpu));
+      }
+      CHECK(!frozen.empty());
+    }
+    nn::lora::LoRAConfig cfg{FLAGS_lora_rank,
+                             static_cast<float>(FLAGS_lora_alpha), 0.0f,
+                             nn::lora::ParseLoRATargetModules("c_attn")};
+    model = nn::lora::GetLoRAModel(model, cfg);
+    if (!FLAGS_lora_load_path.empty())
+      nn::lora::LoadLoRAWeights(model, FLAGS_lora_load_path);
+    if (!FLAGS_lora_initial_path.empty())
+      nn::lora::SaveLoRAWeights(model, FLAGS_lora_initial_path);
+    nn::lora::PrintLoRASummary(model, rank.GlobalRank());
+  }
+
   const uint32_t grad_accum_steps =
       FLAGS_global_batch_size /
       (FLAGS_micro_batch_size * static_cast<uint32_t>(ddp_world_size));
@@ -239,7 +293,26 @@ void Train(const nn::parallel::Rank &rank) {
 
   auto optimizer_creator =
       optimizers::Adam::CreateNamed(static_cast<float>(FLAGS_learning_rate));
-  const auto params_to_optimize = model->NamedParameters();
+  auto params_to_optimize = model->NamedParameters();
+  if (lora) {
+    const auto trainable = nn::lora::GetLoRAParameters(model);
+    CHECK_EQ(trainable.size(), static_cast<size_t>(model_config.n_layer) * 2);
+    std::unordered_set<const Tensor *> selected;
+    for (const auto &p : trainable) {
+      CHECK(p->requires_grad());
+      selected.insert(p.get());
+    }
+    for (const auto &[name, p] : params_to_optimize) {
+      CHECK_EQ(p->requires_grad(), selected.contains(p.get())) << name;
+    }
+    std::erase_if(params_to_optimize, [&](const auto &pair) {
+      return !selected.contains(pair.second.get());
+    });
+    CHECK_EQ(params_to_optimize.size(), trainable.size());
+    std::cout << "LORA_OPTIMIZER " << trainable.size() << " "
+              << nn::lora::CountTrainableParameters(model) << " "
+              << grad_accum_steps << std::endl;
+  }
   std::shared_ptr<Optimizer> optimizer;
   if (FLAGS_zero_stage >= 1) {
     auto model_chunks =
@@ -338,6 +411,35 @@ void Train(const nn::parallel::Rank &rank) {
                        reserved_mb)
                 << std::endl;
     }
+  }
+
+  if (lora && FLAGS_lora_verify_frozen) {
+    size_t count = 0;
+    size_t bytes = 0;
+    for (const auto &[name, p] : model->NamedParameters()) {
+      if (p->requires_grad()) continue;
+      CHECK(frozen.contains(name)) << name;
+      const auto &before = frozen.at(name);
+      auto after = p->To(Device());
+      core::GetDeviceGuardImpl(p->GetDevice().type())
+          ->SynchronizeDevice(p->GetDevice());
+      CHECK(after.IsContiguous() && before->Dims() == after.Dims() &&
+            before->Dtype() == after.Dtype())
+          << name;
+      if (before->SizeInBytes() > 0) {
+        CHECK_EQ(std::memcmp(before->DataPtr(), after.DataPtr(),
+                             before->SizeInBytes()),
+                 0)
+            << name;
+      }
+      bytes += before->SizeInBytes();
+      ++count;
+    }
+    CHECK_EQ(count, frozen.size());
+    std::cout << "LORA_FROZEN " << count << " " << bytes << std::endl;
+  }
+  if (lora && !FLAGS_lora_save_path.empty()) {
+    nn::lora::SaveLoRAWeights(model, FLAGS_lora_save_path);
   }
 
   if (rank.IsLastRank() && FLAGS_print_timing && !step_duration_ms.empty()) {
@@ -441,6 +543,7 @@ int main(int argc, char *argv[]) {
     // remaining global/SDK teardown; _Exit does not flush C++ streams.
     std::cout.flush();
     std::cerr.flush();
+    feedback::StrideFeedback::DumpReportIfEnabled();
     std::_Exit(0);
   }
 #endif

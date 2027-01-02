@@ -3,25 +3,56 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <ostream>
+#include <type_traits>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
+
 namespace infini_train::kernels::cpu {
-void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
+void AccumulateGrad(const std::shared_ptr<Tensor> &gradient_raw, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
-    static_cast<float *>(tensor->DataPtr())[idx] +=
-        rate * static_cast<const float *>(gradient->DataPtr())[idx];
+  CHECK(gradient_raw->GetDevice() == tensor->GetDevice())
+      << "AccumulateGrad: device mismatch";
+  CHECK(gradient_raw->Dtype() == tensor->Dtype())
+      << "AccumulateGrad: dtype mismatch";
+  CHECK_EQ(gradient_raw->NumElements(), tensor->NumElements())
+      << "AccumulateGrad: element count mismatch";
+  CHECK(tensor->IsContiguous())
+      << "AccumulateGrad: expected contiguous destination";
+  if (tensor->NumElements() == 0) {
+    return;
   }
+  const auto gradient = gradient_raw->ContiguousForOp("AccumulateGrad");
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      gradient->Dtype(),
+      [&]<typename T>() {
+        using Compute =
+            std::conditional_t<std::is_same_v<T, double>, double, float>;
+        const auto *src = static_cast<const T *>(gradient->DataPtr());
+        auto *dst = static_cast<T *>(tensor->DataPtr());
+        const auto count = gradient->NumElements();
+        for (size_t i = 0; i < count; ++i) {
+          dst[i] = static_cast<T>(static_cast<Compute>(dst[i]) +
+                                  rate * static_cast<Compute>(src[i]));
+        }
+      },
+      "CPU AccumulateGrad");
 }
 
-void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad_raw,
                         const std::shared_ptr<Tensor> &param,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
+  // 梯度可能来自 view（非连续），param/m/v 恒为连续布局
+  const auto grad = grad_raw->ContiguousForOp("AdamAccumulateGrad");
   const float *grad_data = static_cast<const float *>(grad->DataPtr());
   float *m_data = static_cast<float *>(m->DataPtr());
   float *v_data = static_cast<float *>(v->DataPtr());

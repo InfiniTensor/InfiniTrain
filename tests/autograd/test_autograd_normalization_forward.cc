@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #include <memory>
@@ -96,6 +97,47 @@ TEST_P(AutogradNormalizationForwardTest, LayerNormThreeDim) {
   EXPECT_FALSE(result[2]->requires_grad());
   EXPECT_EQ(result[2]->grad_fn(), nullptr);
   EXPECT_EQ(result[0]->Dims(), (std::vector<int64_t>{2, 1, 4}));
+}
+
+TEST_P(AutogradNormalizationForwardTest, LayerNormAcceptsNonContiguousInput) {
+  constexpr int64_t batch_size = 2;
+  constexpr int64_t seq_len = 5;
+  constexpr int64_t embed_dim = 4;
+  std::vector<float> input_values(batch_size * embed_dim * seq_len);
+  for (size_t i = 0; i < input_values.size(); ++i) {
+    input_values[i] =
+        static_cast<float>(static_cast<int>(i * 7 % 19) - 9) * 0.25f;
+  }
+  std::vector<float> weight_values{0.5f, -1.0f, 2.0f, 1.5f};
+  std::vector<float> bias_values{0.25f, -0.5f, 0.75f, -0.125f};
+
+  auto base = std::make_shared<Tensor>(
+      input_values.data(), std::vector<int64_t>{batch_size, embed_dim, seq_len},
+      DataType::kFLOAT32, GetDevice());
+  auto input = base->Transpose(1, 2);
+  ASSERT_EQ(input->Dims(),
+            (std::vector<int64_t>{batch_size, seq_len, embed_dim}));
+  ASSERT_FALSE(input->IsContiguous());
+  auto weight = std::make_shared<Tensor>(weight_values.data(),
+                                         std::vector<int64_t>{embed_dim},
+                                         DataType::kFLOAT32, GetDevice());
+  auto bias = std::make_shared<Tensor>(bias_values.data(),
+                                       std::vector<int64_t>{embed_dim},
+                                       DataType::kFLOAT32, GetDevice());
+
+  auto got = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply(
+      {input, weight, bias})[0];
+  auto expected = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply(
+      {input->Contiguous(), weight, bias})[0];
+  auto got_host = test::ToFlatHostTensor(got);
+  auto expected_host = test::ToFlatHostTensor(expected);
+  ASSERT_EQ(got_host->NumElements(), expected_host->NumElements());
+  const auto *got_data = static_cast<const float *>(got_host->DataPtr());
+  const auto *expected_data =
+      static_cast<const float *>(expected_host->DataPtr());
+  for (size_t i = 0; i < got_host->NumElements(); ++i) {
+    EXPECT_NEAR(got_data[i], expected_data[i], 1e-5f) << "i=" << i;
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradNormalizationForwardTest);

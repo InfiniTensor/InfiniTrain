@@ -9,6 +9,7 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -144,7 +145,8 @@ bool FunctionCtx::IsNonDifferentiable(
 
 Function::Function() : ctx_(), type_(kUndefinedType) {}
 
-Function::Function(const std::string &type) : ctx_(), type_(type) {}
+Function::Function(const std::string &type, GradPolicy policy)
+    : ctx_(), type_(type), grad_policy_(policy) {}
 
 Function::~Function() = default;
 
@@ -271,13 +273,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
-          if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
-          }
         }
       }
     }
@@ -302,6 +300,21 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+void Function::PrepareBackward() {
+  // Count only edges reachable from this loss. A sibling split may have a
+  // consumer in the forward graph that never contributes to this backward.
+  std::vector<Function *> pending{this};
+  while (!pending.empty()) {
+    auto *node = pending.back();
+    pending.pop_back();
+    for (const auto &[next, index] : node->next_functions_) {
+      if (next && ++next->dependencies_number_ == 1) {
+        pending.push_back(next.get());
+      }
+    }
+  }
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
@@ -312,18 +325,57 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   if (grad_outputs_.empty()) {
     grad_outputs_.resize(1, nullptr);
   }
-  if (!grad_outputs_.at(grad_output_idx)) {
-    grad_outputs_[grad_output_idx] = std::move(grad_output);
+  auto &slot = grad_outputs_.at(grad_output_idx);
+  if (!slot) {
+    // Keep the first contribution read-only until we know it needs a writer.
+    slot = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    CHECK(slot->GetDevice() == device)
+        << "Gradient contributions on different devices";
+    CHECK(slot->Dims() == grad_output->Dims())
+        << "Gradient contribution shape mismatch";
+    // A join can precede the leaf by several views. Keep the wider compute
+    // type here, independent of which consumer finishes first.
+    if (slot->Dtype() != grad_output->Dtype()) {
+      CHECK(IsFloatingPointDType(slot->Dtype()) &&
+            IsFloatingPointDType(grad_output->Dtype()))
+          << "Cannot combine non-floating gradient types";
+      const auto dtype = PromoteDataTypes(slot->Dtype(), grad_output->Dtype());
+      if (slot->Dtype() != dtype) {
+        slot = std::make_shared<Tensor>(slot->To(dtype));
+      }
+      if (grad_output->Dtype() != dtype) {
+        grad_output = std::make_shared<Tensor>(grad_output->To(dtype));
+      }
+    }
+    // A full-size contiguous view can still alias the caller or another edge.
+    if (!slot->IsContiguous() || slot.use_count() != 1 ||
+        !slot->HasUniqueStorage()) {
+      slot = slot->CopiedContiguous("AccumulateGradBackward",
+                                    "private writable gradient");
+    }
+    if (device.IsPrivateUse1() && !grad_output->IsContiguous()) {
+      grad_output = grad_output->ContiguousForOp("AccumulateGradBackward");
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    kernel.Call<void>(grad_output, 1.0f, slot);
+    grad_output.reset();
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  if ((grad_outputs_reached_ == grad_outputs_.size() ||
+       grad_policy_ == GradPolicy::kStridedOptional) &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
+    if (grad_policy_ == GradPolicy::kContiguous ||
+        !backward_pre_hooks_.empty() || !backward_post_hooks_.empty()) {
+      for (auto &grad : grad_outputs_) {
+        if (grad && !grad->IsContiguous()) {
+          grad = grad->ContiguousForOp((type_ + "::Backward").c_str());
+        }
+      }
+    }
     // Call backward pre-hooks
     for (const auto &hook : backward_pre_hooks_) {
       if (hook) {
@@ -349,6 +401,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_.clear();
     grad_outputs_reached_ = 0;
     dependencies_reached_ = 0;
+    dependencies_number_ = 0;
 
     CHECK_EQ(grad_inputs.size(), next_functions_.size());
     auto propagate_grad_input = [&](size_t idx) {
@@ -384,8 +437,6 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     next_functions_.clear();
   }
 }
-
-void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

@@ -253,6 +253,67 @@ TEST_P(AutogradElementwiseBackwardTest,
   EXPECT_EQ(grad_inputs[1]->Dims(), (std::vector<int64_t>{8192}));
 }
 
+TEST_P(AutogradElementwiseBackwardTest, MulStridedBroadcastBackward) {
+  // a/b/grad_output 都是末维 step=2 的切片视图，b 还沿最外维广播：
+  // 前向是"跨步 + 广播"，反向的 grad_b 需要沿广播维归约。
+  const std::vector<int64_t> a_dims{3, 2, 16};
+  const std::vector<int64_t> b_dims{2, 16};
+  std::vector<float> a_base_values(3 * 2 * 32);
+  std::vector<float> b_base_values(2 * 32);
+  std::vector<float> grad_base_values(3 * 2 * 32);
+  for (size_t i = 0; i < a_base_values.size(); ++i) {
+    a_base_values[i] = static_cast<float>(i + 1);
+    grad_base_values[i] = static_cast<float>(i % 7) * 0.25f - 0.5f;
+  }
+  for (size_t i = 0; i < b_base_values.size(); ++i) {
+    b_base_values[i] = static_cast<float>(i % 5) * 0.5f - 1.0f;
+  }
+
+  auto a_base = std::make_shared<Tensor>(a_base_values.data(),
+                                         std::vector<int64_t>{3, 2, 32},
+                                         DataType::kFLOAT32, GetDevice());
+  auto b_base = std::make_shared<Tensor>(b_base_values.data(),
+                                         std::vector<int64_t>{2, 32},
+                                         DataType::kFLOAT32, GetDevice());
+  auto grad_base = std::make_shared<Tensor>(grad_base_values.data(),
+                                            std::vector<int64_t>{3, 2, 32},
+                                            DataType::kFLOAT32, GetDevice());
+  auto a = std::make_shared<Tensor>(*a_base, a_dims,
+                                    std::vector<int64_t>{64, 32, 2}, 0);
+  auto b =
+      std::make_shared<Tensor>(*b_base, b_dims, std::vector<int64_t>{32, 2}, 0);
+  auto grad = std::make_shared<Tensor>(*grad_base, a_dims,
+                                       std::vector<int64_t>{64, 32, 2}, 0);
+  ASSERT_FALSE(a->IsContiguous());
+  ASSERT_FALSE(b->IsContiguous());
+  ASSERT_FALSE(grad->IsContiguous());
+
+  const int64_t rows = a_dims[1];
+  std::vector<float> expected_grad_a(a_dims[0] * rows * a_dims[2]);
+  std::vector<float> expected_grad_b(rows * a_dims[2], 0.0f);
+  for (int64_t i = 0; i < a_dims[0]; ++i) {
+    for (int64_t j = 0; j < rows; ++j) {
+      for (int64_t k = 0; k < a_dims[2]; ++k) {
+        const int64_t base_idx = (i * rows + j) * 32 + 2 * k;
+        const float a_val = a_base_values[base_idx];
+        const float b_val = b_base_values[j * 32 + 2 * k];
+        const float grad_val = grad_base_values[base_idx];
+        expected_grad_a[(i * rows + j) * a_dims[2] + k] = grad_val * b_val;
+        expected_grad_b[j * a_dims[2] + k] += grad_val * a_val;
+      }
+    }
+  }
+
+  auto mul_fn = std::make_shared<autograd::Mul>();
+  mul_fn->Apply({a, b});
+  auto grad_inputs = mul_fn->Backward({grad});
+  ASSERT_EQ(grad_inputs.size(), 2);
+  EXPECT_EQ(grad_inputs[0]->Dims(), a_dims);
+  EXPECT_EQ(grad_inputs[1]->Dims(), b_dims);
+  test::ExpectTensorNear(grad_inputs[0], expected_grad_a, 1e-4f);
+  test::ExpectTensorNear(grad_inputs[1], expected_grad_b, 1e-4f);
+}
+
 TEST_P(AutogradElementwiseBackwardTest, DivBackward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);

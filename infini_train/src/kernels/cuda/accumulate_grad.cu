@@ -1,5 +1,8 @@
 #include <cmath>
 #include <memory>
+#include <ostream>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -21,8 +24,20 @@ __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
   }
 }
 
-void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
+void AccumulateGrad(const std::shared_ptr<Tensor> &gradient_raw, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
+  CHECK(gradient_raw->GetDevice() == tensor->GetDevice())
+      << "AccumulateGrad: device mismatch";
+  CHECK(gradient_raw->Dtype() == tensor->Dtype())
+      << "AccumulateGrad: dtype mismatch";
+  CHECK_EQ(gradient_raw->NumElements(), tensor->NumElements())
+      << "AccumulateGrad: element count mismatch";
+  CHECK(tensor->IsContiguous())
+      << "AccumulateGrad: expected contiguous destination";
+  if (tensor->NumElements() == 0) {
+    return;
+  }
+  const auto gradient = gradient_raw->ContiguousForOp("AccumulateGrad");
   size_t num_elements = gradient->NumElements();
 
   int threads_per_block = 256;
@@ -73,11 +88,13 @@ __global__ void AdamAccumulateGradKernel(const T *grad_data, T *param_data,
   }
 }
 
-void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad_raw,
                         const std::shared_ptr<Tensor> &param,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
+  // 梯度可能来自 view（非连续），param/m/v 恒为连续布局
+  const auto grad = grad_raw->ContiguousForOp("AdamAccumulateGrad");
   size_t num_elements = grad->NumElements();
 
   const float bias_correction_m = 1.0f - std::pow(beta1, t);

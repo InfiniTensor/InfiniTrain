@@ -172,8 +172,9 @@ PermutationResult Permute(const std::shared_ptr<Tensor> &tokens,
           metadata.expanded_sorted_indices->RepeatInterleave(hidden_size, 1);
     }
     permuted_input = tokens->Gather(0, expanded_sorted_indices);
-    permuted_probs = probs->View({static_cast<int64_t>(probs->NumElements())})
-                         ->Gather(0, metadata.selected_probs_indices);
+    permuted_probs =
+        probs->Reshape({static_cast<int64_t>(probs->NumElements())})
+            ->Gather(0, metadata.selected_probs_indices);
   }
 
   return {permuted_input, permuted_probs, metadata};

@@ -34,8 +34,11 @@ __global__ void EmbeddingForwardKernel(const int64_t *input, T *output,
 }
 
 std::shared_ptr<Tensor> EmbeddingForward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &weight) {
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &weight_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("EmbeddingForward");
+  const auto weight = weight_raw->ContiguousForOp("EmbeddingForward");
   CHECK(input->Dtype() == DataType::kINT64);
   CHECK_EQ(weight->Dims().size(), 2);
 
@@ -98,10 +101,48 @@ __global__ void EmbeddingBackwardKernel(const int64_t *input_ptr,
   }
 }
 
+// One block owns the first occurrence of each id. For short inputs a
+// bounded scan avoids unordered atomic additions and a sorting workspace.
+// All threads visit matching rows in token order, including a partial tile.
+constexpr int kOrderedEmbeddingThreads = 256;
+
+template <typename T>
+__global__ void EmbeddingBackwardOrderedKernel(const int64_t *ids,
+                                               const T *grad, T *weight_grad,
+                                               int count, int width,
+                                               int vocab_size) {
+  const int row = blockIdx.x;
+  const int64_t id = ids[row];
+  if (id < 0 || id >= vocab_size) {
+    return;
+  }
+  const int lane = threadIdx.x;
+  const bool match = lane < count && ids[lane] == id;
+  if (__syncthreads_or(lane < row && match)) {
+    return;
+  }
+  __shared__ bool matches[kOrderedEmbeddingThreads];
+  matches[lane] = match;
+  const bool repeated = __syncthreads_or(lane > row && match);
+  for (int64_t col = lane; col < width; col += blockDim.x) {
+    T sum = grad[row * static_cast<int64_t>(width) + col];
+    for (int i = row + 1; repeated && i < count; ++i) {
+      if (matches[i]) {
+        sum += grad[i * static_cast<int64_t>(width) + col];
+      }
+    }
+    weight_grad[id * width + col] = sum;
+  }
+}
+
 std::shared_ptr<Tensor> EmbeddingBackward(
-    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &input_raw,
     const std::vector<int64_t> &weight_dims,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("EmbeddingBackward");
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("EmbeddingBackward");
   CHECK(input->Dtype() == DataType::kINT64);
   CHECK_EQ(weight_dims.size(), 2);
   auto device = input->GetDevice();
@@ -131,6 +172,19 @@ std::shared_ptr<Tensor> EmbeddingBackward(
       dtype,
       [=]<typename T>() {
         grad_weight->Fill(0.0);
+        if (num_tokens == 0) {
+          return;
+        }
+        if (num_tokens <= kOrderedEmbeddingThreads) {
+          EmbeddingBackwardOrderedKernel<<<num_tokens, kOrderedEmbeddingThreads,
+                                           0, cuda_stream>>>(
+              static_cast<const int64_t *>(input->DataPtr()),
+              static_cast<const T *>(grad_output->DataPtr()),
+              static_cast<T *>(grad_weight->DataPtr()), num_tokens,
+              embedding_dim, vocab_size);
+          CUDA_CHECK(cudaGetLastError());
+          return;
+        }
         EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
                                   cuda_stream>>>(
             static_cast<const int64_t *>(input->DataPtr()),

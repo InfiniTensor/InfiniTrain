@@ -73,8 +73,9 @@ std::vector<std::shared_ptr<Tensor>> MoELayer::Forward(
   const int64_t num_global_experts = RequireMoEConfig(config_).num_experts;
   const int64_t num_tokens =
       router_output[0]->NumElements() / num_global_experts;
-  auto routing_map = router_output[1]->View({num_tokens, num_global_experts});
-  auto probs = router_output[0]->View({num_tokens, num_global_experts});
+  auto routing_map =
+      router_output[1]->Reshape({num_tokens, num_global_experts});
+  auto probs = router_output[0]->Reshape({num_tokens, num_global_experts});
 
   // init dispatcher
   const auto &device = hidden_states->GetDevice();

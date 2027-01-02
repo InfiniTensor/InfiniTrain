@@ -82,8 +82,11 @@ __global__ void CrossEntropyForwardKernel(
 }
 
 std::shared_ptr<Tensor> CrossEntropyForward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &target) {
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &target_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("CrossEntropyForward");
+  const auto target = target_raw->ContiguousForOp("CrossEntropyForward");
   const auto &input_dims = input->Dims();
   CHECK_GE(input_dims.size(), 2);
   const int bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), 1,
@@ -209,8 +212,14 @@ __global__ void CrossEntropyBackwardKernel(
 }
 
 std::shared_ptr<Tensor> CrossEntropyBackward(
-    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &target_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("CrossEntropyBackward");
+  const auto target = target_raw->ContiguousForOp("CrossEntropyBackward");
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("CrossEntropyBackward");
   const auto &input_dims = input->Dims();
   CHECK_GE(input_dims.size(), 2);
   const int bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), 1,

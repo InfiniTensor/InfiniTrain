@@ -18,8 +18,10 @@
 namespace infini_train::kernels::cpu {
 
 std::vector<std::shared_ptr<Tensor>> TopKForward(
-    const std::shared_ptr<Tensor> &input, int64_t topk, int64_t dim,
+    const std::shared_ptr<Tensor> &input_raw, int64_t topk, int64_t dim,
     bool largest, bool sorted) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("TopKForward");
   CHECK(input->Dtype() == DataType::kFLOAT32)
       << "CPU TopKForward currently supports float32 only";
   CHECK_GE(input->Dims().size(), 1);
@@ -88,10 +90,13 @@ std::vector<std::shared_ptr<Tensor>> TopKForward(
   return {top_values, top_indices};
 }
 
-std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
-                                     const std::shared_ptr<Tensor> &indices,
-                                     const std::vector<int64_t> &input_dims,
-                                     int64_t dim) {
+std::shared_ptr<Tensor> TopKBackward(
+    const std::shared_ptr<Tensor> &grad_values_raw,
+    const std::shared_ptr<Tensor> &indices_raw,
+    const std::vector<int64_t> &input_dims, int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_values = grad_values_raw->ContiguousForOp("TopKBackward");
+  const auto indices = indices_raw->ContiguousForOp("TopKBackward");
   CHECK(indices->Dtype() == DataType::kINT64)
       << "CPU TopKBackward expects int64 indices";
   CHECK(grad_values->Dims() == indices->Dims());
