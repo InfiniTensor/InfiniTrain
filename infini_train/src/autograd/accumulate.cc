@@ -1,8 +1,6 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -33,21 +31,22 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
   core::DeviceGuard guard(device);
 
   if (grad_output) {
+    CHECK(grad_output->GetDevice() == device)
+        << "Leaf gradient device mismatch";
+    CHECK(grad_output->Dims() == tensor_->Dims())
+        << "Leaf gradient shape mismatch";
+    // Cast once at the leaf boundary, before hooks and in-place updates.
+    if (grad_output->Dtype() != tensor_->Dtype()) {
+      CHECK(IsFloatingPointDType(grad_output->Dtype()) &&
+            IsFloatingPointDType(tensor_->Dtype()))
+          << "Cannot cast a non-floating leaf gradient";
+      grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
+    }
     if (!grad_output->IsContiguous()) {
       // 视图算子会把非连续布局的梯度直接传回叶子节点，累加 kernel 以连续布局
       // 为前提，这里统一先做一次逻辑顺序的连续化（等价 PyTorch 的
       // grad.contiguous()）。
       grad_output = grad_output->CopiedContiguous();
-    }
-    if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
     }
 
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
@@ -81,10 +80,11 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       // 每个叶子在首次累加时都会多出一份与参数等大的临时缓冲，
       // Llama-3.2-1B 反向末尾的 embedding 梯度（1 GB）会因此把峰值顶穿。
       std::shared_ptr<Tensor> new_grad;
-      if (grad_output->IsView()) {
-        new_grad = std::make_shared<Tensor>(
-            tensor_->Dims(), grad_output->Dtype(), tensor_->GetDevice());
-        new_grad->CopyFrom(grad_output);
+      // grad_outputs[0] and our local handle account for two references.
+      if (grad_output->IsView() || !grad_output->HasUniqueStorage() ||
+          grad_output.use_count() > 2) {
+        new_grad = grad_output->CopiedContiguous("AccumulateGradBackward",
+                                                 "isolate leaf gradient");
       } else {
         new_grad = std::make_shared<Tensor>(*grad_output.get(), 0,
                                             grad_output->Dims());

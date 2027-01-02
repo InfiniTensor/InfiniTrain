@@ -16,8 +16,9 @@ namespace infini_train::kernels::cuda {
 
 template <typename T>
 __global__ void FillKernel(T *data, T value, size_t size) {
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < size) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < size; idx += grid_stride) {
     data[idx] = value;
   }
 }

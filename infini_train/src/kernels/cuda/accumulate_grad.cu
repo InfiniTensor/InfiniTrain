@@ -1,5 +1,8 @@
 #include <cmath>
 #include <memory>
+#include <ostream>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -23,7 +26,17 @@ __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
 
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient_raw, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  // 梯度可能来自 view（非连续），被写入的 param.grad 恒为连续布局
+  CHECK(gradient_raw->GetDevice() == tensor->GetDevice())
+      << "AccumulateGrad: device mismatch";
+  CHECK(gradient_raw->Dtype() == tensor->Dtype())
+      << "AccumulateGrad: dtype mismatch";
+  CHECK_EQ(gradient_raw->NumElements(), tensor->NumElements())
+      << "AccumulateGrad: element count mismatch";
+  CHECK(tensor->IsContiguous())
+      << "AccumulateGrad: expected contiguous destination";
+  if (tensor->NumElements() == 0) {
+    return;
+  }
   const auto gradient = gradient_raw->ContiguousForOp("AccumulateGrad");
   size_t num_elements = gradient->NumElements();
 

@@ -44,7 +44,7 @@ class Transpose : public Function {
   static constexpr char kType[] = "TransposeFunction";
 
   Transpose(int64_t dim0, int64_t dim1)
-      : Function(kType), dim0_(dim0), dim1_(dim1) {}
+      : Function(kType, GradPolicy::kStrided), dim0_(dim0), dim1_(dim1) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -60,7 +60,7 @@ class Permute : public Function {
   static constexpr char kType[] = "PermuteFunction";
 
   explicit Permute(const std::vector<int64_t> &dims)
-      : Function(kType), perm_(dims) {}
+      : Function(kType, GradPolicy::kStrided), perm_(dims) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -79,7 +79,7 @@ class Expand : public Function {
   static constexpr char kType[] = "ExpandFunction";
 
   explicit Expand(const std::vector<int64_t> &sizes)
-      : Function(kType), sizes_(sizes) {}
+      : Function(kType, GradPolicy::kStrided), sizes_(sizes) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -98,7 +98,7 @@ class ContiguousCopy : public Function {
  public:
   static constexpr char kType[] = "ContiguousCopyFunction";
 
-  ContiguousCopy() : Function(kType) {}
+  ContiguousCopy() : Function(kType, GradPolicy::kStrided) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -126,7 +126,7 @@ class RepeatInterleave : public Function {
   static constexpr char kType[] = "RepeatInterleaveFunction";
 
   RepeatInterleave(int64_t repeat, int64_t dim)
-      : Function(kType), repeat_(repeat), dim_(dim) {}
+      : Function(kType, GradPolicy::kStrided), repeat_(repeat), dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override;
@@ -147,7 +147,13 @@ class Split : public Function {
   static constexpr char kType[] = "SplitFunction";
 
   Split(int64_t split_size, int dim = 0)
-      : Function(kType), split_size_(split_size), dim_(dim) {}
+      : Function(kType, GradPolicy::kStridedOptional),
+        split_size_(split_size),
+        dim_(dim) {}
+  Split(const std::vector<int64_t> &sizes, int dim)
+      : Function(kType, GradPolicy::kStridedOptional),
+        dim_(dim),
+        sizes_(sizes) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -160,6 +166,7 @@ class Split : public Function {
  private:
   const int64_t split_size_ = 0;
   const int dim_ = 0;
+  std::vector<int64_t> sizes_;
   std::vector<int64_t> input_dims_;
 };
 
@@ -167,7 +174,7 @@ class Stack : public Function {
  public:
   static constexpr char kType[] = "StackFunction";
 
-  Stack(int64_t dim) : Function(kType), dim_(dim) {}
+  Stack(int64_t dim) : Function(kType, GradPolicy::kStrided), dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -207,7 +214,10 @@ class Slice : public Function {
 
   Slice(const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
         const std::vector<int64_t> &steps)
-      : Function(kType), starts_(starts), ends_(ends), steps_(steps) {}
+      : Function(kType, GradPolicy::kStrided),
+        starts_(starts),
+        ends_(ends),
+        steps_(steps) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -217,8 +227,8 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const std::vector<int64_t> starts_;
-  const std::vector<int64_t> ends_;
+  std::vector<int64_t> starts_;
+  std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
 };
 

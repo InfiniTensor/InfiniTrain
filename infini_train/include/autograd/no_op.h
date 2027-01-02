@@ -18,7 +18,7 @@ class NoOp : public Function {
   static constexpr char kType[] = "NoOpFunction";
 
   explicit NoOp(const std::vector<int64_t> &output_dims)
-      : Function(kType), output_dims_(output_dims) {}
+      : Function(kType, GradPolicy::kStrided), output_dims_(output_dims) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

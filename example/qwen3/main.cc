@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -22,6 +25,7 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/lora/lora_config.h"
+#include "infini_train/include/nn/lora/projection_reuse.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/tensor.h"
@@ -30,6 +34,10 @@
 // a vendor dependency to the upstream example.
 #ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_HEADER
 #include INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_HEADER
+#endif
+
+#ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS
+#include "infini_train/include/feedback.h"
 #endif
 
 #include "infini_train/include/autocast.h"
@@ -58,6 +66,7 @@
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
 #endif
@@ -67,6 +76,143 @@
 #include "example/common/tokenizer.h"
 #include "example/qwen3/checkpoint_loader.h"
 #include "example/qwen3/config.h"
+
+namespace infini_train::compact_trial {
+// Single-rank LLMC LoRA experiment. Keep the actual FP32 CPU tensors alive.
+// Each projection visits FP32 device memory individually only during casting.
+class Scope {
+ public:
+  Scope() = default;
+  Scope(const Scope &) = delete;
+  Scope &operator=(const Scope &) = delete;
+  void Measure(const char *phase, Device device) const {
+    if (!device.IsPrivateUse1()) return;
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    impl->SynchronizeDevice(device);
+    auto [used, reserved] = impl->GetMemPoolPeakMB(device);
+    auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count();
+    std::printf("P22_PHASE %s %lld %zu %zu\n", phase,
+                static_cast<long long>(stamp), used, reserved);
+    std::fflush(stdout);
+  }
+
+  void Stage(nn::Module &model, Device device) {
+    CHECK(entries_.empty() && device.IsPrivateUse1());
+    std::size_t bytes = 0;
+    for (const auto &[name, module] : model.NamedModules()) {
+      if (!name.ends_with(".attn.c_attn") && !name.ends_with(".attn.c_proj") &&
+          !name.ends_with(".mlp.c_fc") && !name.ends_with(".mlp.c_proj"))
+        continue;
+      if (!module->has_parameter("weight")) continue;
+      auto *slot = module->mutable_parameter("weight");
+      const auto &w = *slot;
+      if (!w || w.use_count() != 1 || w->IsView() || !w->IsContiguous() ||
+          !w->HasUniqueStorage() || w->StorageOffset() != 0 || !w->is_leaf() ||
+          w->grad() || w->grad_fn() || w->Dims().size() != 2 ||
+          !w->GetDevice().IsCPU() || w->Dtype() != DataType::kFLOAT32 ||
+          w->pre_accumulate_grad_hook() || w->post_accumulate_grad_hook())
+        continue;
+      auto upload = std::make_shared<Tensor>(w->To(device));
+      auto cast = std::make_shared<Tensor>(upload->To(DataType::kBFLOAT16));
+      core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+      CHECK(cast->Dims() == w->Dims() && cast->IsContiguous());
+      CHECK_EQ(w->SizeInBytes(), 2 * cast->SizeInBytes());
+      bytes += w->SizeInBytes();
+      CHECK(entries_.emplace(name, Entry{w, cast->DataPtr(), nullptr, nullptr})
+                .second);
+      *slot = std::move(cast);
+    }
+    std::printf("P22_STAGE %zu %zu %zu\n", entries_.size(), bytes, bytes / 2);
+    std::fflush(stdout);
+    CHECK(!entries_.empty());
+  }
+
+  void Bind(nn::Module &model) {
+    std::size_t n = 0;
+    for (const auto &[name, module] : model.NamedModules()) {
+      auto found = entries_.find(name);
+      if (found == entries_.end()) continue;
+      auto &entry = found->second;
+      CHECK(!entry.layer);
+      entry.layer = module;
+      entry.weight = module->parameter("weight");
+      ++n;
+    }
+    CHECK_EQ(n, entries_.size());
+    CheckFrozen();
+  }
+
+  void CheckFrozen() const {
+    for (const auto &[name, entry] : entries_) {
+      const auto &w = entry.layer->parameter("weight");
+      CHECK(w.get() == entry.weight.get() && w->DataPtr() == entry.buffer)
+          << "Projection replaced: " << name;
+      CHECK(!w->requires_grad() && !w->grad() && !w->grad_fn() &&
+            w->IsContiguous() && w->Dtype() == DataType::kBFLOAT16 &&
+            w->GetDevice().IsPrivateUse1() && w->Dims() == entry.host->Dims())
+          << "Invalid frozen projection: " << name;
+    }
+  }
+
+  void Verify(Device device) const {
+    CheckFrozen();
+    std::size_t checked = 0;
+    for (const auto &[name, entry] : entries_) {
+      auto upload = std::make_shared<Tensor>(entry.host->To(device));
+      auto expected = upload->To(DataType::kBFLOAT16);
+      auto ref = expected.To(Device());
+      auto trained = entry.weight->To(Device());
+      core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+      CHECK_EQ(ref.SizeInBytes(), trained.SizeInBytes());
+      CHECK_EQ(std::memcmp(ref.DataPtr(), trained.DataPtr(), ref.SizeInBytes()),
+               0)
+          << name;
+      ++checked;
+    }
+    std::printf("P22_VERIFIED %zu\n", checked);
+    std::fflush(stdout);
+  }
+
+  void RestoreHost(nn::Module &model, Device device) {
+    CheckFrozen();
+    for (auto &[name, entry] : entries_) {
+      entry.host->set_requires_grad(false);
+      *entry.layer->mutable_parameter("weight") = entry.host;
+      entry.weight.reset();
+    }
+    // Transfer the remaining modules and buffers. Transfer to the same CPU
+    // aliases each master allocation, but Module::To creates a tensor wrapper.
+    model.To(Device());
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    std::size_t restored = 0;
+    for (auto &[name, entry] : entries_) {
+      auto *slot = entry.layer->mutable_parameter("weight");
+      CHECK((*slot)->GetDevice().IsCPU() &&
+            (*slot)->DataPtr() == entry.host->DataPtr() &&
+            (*slot)->Dtype() == DataType::kFLOAT32 &&
+            (*slot)->Dims() == entry.host->Dims())
+          << name;
+      *slot = entry.host;
+      CHECK(entry.layer->parameter("weight").get() == entry.host.get());
+      ++restored;
+    }
+    std::printf("P22_RESTORED %zu\n", restored);
+    std::fflush(stdout);
+    entries_.clear();
+  }
+
+ private:
+  struct Entry {
+    std::shared_ptr<Tensor> host;
+    const void *buffer;
+    std::shared_ptr<nn::Module> layer;
+    std::shared_ptr<Tensor> weight;
+  };
+  std::map<std::string, Entry> entries_;
+};
+}  // namespace infini_train::compact_trial
 
 // TODO(jym): Reorganize CLI flags into categories for better readability and
 // maintainability. I/O
@@ -367,6 +513,22 @@ void Train(const nn::parallel::Rank &rank) {
     model = std::make_shared<nn::TransformerModel>(model_config);
   }
 
+  // Standalone LoRA training only. Stage the projection tensors before the
+  // existing module transfer and verify that LoRA keeps them frozen.
+  const auto *opt = std::getenv("P22_STREAM");
+  const bool stream = opt && std::string(opt) == "1";
+  const bool eligible =
+      FLAGS_lora_rank > 0 && !FLAGS_llmc_filepath.empty() &&
+      ParseDtype(FLAGS_dtype) == DataType::kBFLOAT16 &&
+      device.IsPrivateUse1() && ddp_world_size == 1 && tp_world_size == 1 &&
+      pp_world_size == 1 && cp_world_size == 1 && sp_world_size == 1 &&
+      FLAGS_load.empty() && FLAGS_save.empty() && FLAGS_tokenizer_bin.empty() &&
+      FLAGS_val_loss_every == 0 && FLAGS_zero_stage == 0 &&
+      !FLAGS_lora_load_path.empty() && !FLAGS_lora_save_path.empty();
+  CHECK(!stream || eligible) << "P22_STREAM requires isolated LoRA training";
+  infini_train::compact_trial::Scope compact;
+  if (stream) compact.Measure("load", device);
+  if (stream) compact.Stage(*model, device);
   model->To(device);
 
 #ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS
@@ -388,12 +550,28 @@ void Train(const nn::parallel::Rank &rank) {
         nn::lora::ParseLoRATargetModules(FLAGS_lora_target_modules)};
 
     // GetLoRAModel: in-place injection, modifies module tree directly
-    model = nn::lora::GetLoRAModel(model, lora_config);
+    const auto *request = std::getenv("P22_REUSE");
+    bool reuse = request && std::string(request) == "1";
+    CHECK(!reuse || stream);
+    {
+      nn::lora::ProjectionReuse scope(reuse);
+      model = nn::lora::GetLoRAModel(model, lora_config);
+      LOG(INFO) << "Existing LoRA shards: " << scope.Count();
+      if (reuse) {
+        CHECK_GT(scope.Count(), 0u);
+        std::printf("P22_ADOPT %zu\n", scope.Count());
+      }
+    }
 
     // Load LoRA weights if specified
     if (!FLAGS_lora_load_path.empty()) {
       LOG(INFO) << "Loading LoRA weights from: " << FLAGS_lora_load_path;
       nn::lora::LoadLoRAWeights(model, FLAGS_lora_load_path);
+      if (reuse) {
+        auto audit_file = FLAGS_lora_save_path + ".initial";
+        CHECK(!std::filesystem::exists(audit_file));
+        nn::lora::SaveLoRAWeights(model, audit_file);
+      }
     }
 
     // Print LoRA summary
@@ -402,6 +580,8 @@ void Train(const nn::parallel::Rank &rank) {
 
   LOG(INFO) << "Rank " << rank.GlobalRank() << ": Model loaded to device.";
 
+  if (stream) compact.Bind(*model);
+  if (stream) compact.Measure("upload", device);
   const DataType dtype = ParseDtype(FLAGS_dtype);
 
   auto num_micro_batches =
@@ -598,7 +778,9 @@ void Train(const nn::parallel::Rank &rank) {
     });
   };
 
+  if (stream) compact.Measure("setup", device);
   for (int step = start_step; step < FLAGS_num_iteration + 1; ++step) {
+    if (stream) compact.CheckFrozen();
     // Reset precision check counters at start of each iteration for file
     // overwrite
     utils::PrecisionChecker::ResetCounters();
@@ -760,11 +942,18 @@ void Train(const nn::parallel::Rank &rank) {
     }
   }
 
+  if (stream) compact.Measure("trained", device);
+  if (stream) compact.Verify(device);
+  if (stream) compact.Measure("verified", device);
   // Save LoRA weights if enabled and path specified
   if (lora_enabled && !FLAGS_lora_save_path.empty()) {
     LOG(INFO) << "Saving LoRA weights to: " << FLAGS_lora_save_path;
     nn::lora::SaveLoRAWeights(model, FLAGS_lora_save_path);
   }
+  if (stream) compact.Measure("saved", device);
+  // This is a terminal boundary. No optimizer steps after CPU restoration.
+  if (stream) compact.RestoreHost(*model, device);
+  if (stream) compact.Measure("finished", device);
 
 #ifdef PROFILE_MODE
   Profiler::Instance().Report("qwen3.report",
@@ -856,6 +1045,7 @@ int main(int argc, char *argv[]) {
   if (INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS &&
       Device::ParseType(FLAGS_device).value() ==
           Device::DeviceType::kPrivateUse1) {
+    feedback::StrideFeedback::DumpReportIfEnabled();
     std::_Exit(0);
   }
 #endif

@@ -1,10 +1,12 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <ostream>
 #include <string>
 #include <type_traits>  // IWYU pragma: keep
 #include <utility>
+#include <vector>
 
 #include "glog/logging.h"
 
@@ -15,6 +17,8 @@
 #endif
 
 namespace infini_train {
+
+class Tensor;
 
 class KernelFunction {
  public:
@@ -72,6 +76,14 @@ class Dispatcher {
 
   template <typename RetT, class... ArgsT>
   RetT Call(KeyT key, ArgsT... args) const {
+    // Old external backends only accept dense kernel inputs. Transform the
+    // local argument copies, never the saved tensors or in-place destinations.
+    if constexpr (!std::is_void_v<RetT>) {
+      if (key.first == Device::DeviceType::kPrivateUse1 &&
+          !HasKernel({key.first, "StridedCopy"})) {
+        (PrepareInput(key.second, args), ...);
+      }
+    }
     auto kernel = this->GetKernel(key);
 #ifdef PROFILE_MODE
     SetProfileContext(key.second, key.first);
@@ -80,6 +92,13 @@ class Dispatcher {
   }
 
  private:
+  static void PrepareInput(const std::string &op,
+                           std::shared_ptr<Tensor> &input);
+  static void PrepareInput(const std::string &op,
+                           std::vector<std::shared_ptr<Tensor>> &inputs);
+  template <typename T>
+  static void PrepareInput(const std::string &, T &) {}
+
   std::map<KeyT, KernelFunction> key_to_kernel_map_;
 };
 

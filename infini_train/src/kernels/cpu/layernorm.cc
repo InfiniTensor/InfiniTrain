@@ -15,11 +15,17 @@
 
 namespace infini_train::kernels::cpu {
 namespace {
-std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-           std::shared_ptr<Tensor>>
-LayerNormForwardContiguous(const std::shared_ptr<Tensor> &input,
-                           const std::shared_ptr<Tensor> &weight,
-                           const std::shared_ptr<Tensor> &bias, float eps);
+
+void RecordNative(const char *op, const Tensor &layout_source) {
+  auto &feedback = feedback::StrideFeedback::Instance();
+  if (!feedback.enabled()) {
+    return;
+  }
+  feedback.Record(op, feedback::StrideSupport::kNative,
+                  "native strided layernorm",
+                  feedback::DescribeLayout(layout_source));
+}
+
 }  // namespace
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -27,98 +33,68 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
 LayerNormForward(const std::shared_ptr<Tensor> &input,
                  const std::shared_ptr<Tensor> &weight,
                  const std::shared_ptr<Tensor> &bias, const float eps) {
-  // Kernel 按线性下标展开 [B, T, C]，非连续输入先物化（回退路径，Feedback
-  // 记录）
-  return LayerNormForwardContiguous(input->ContiguousForOp("LayerNormForward"),
-                                    weight->ContiguousForOp("LayerNormForward"),
-                                    bias->ContiguousForOp("LayerNormForward"),
-                                    eps);
-}
-
-namespace {
-std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-           std::shared_ptr<Tensor>>
-LayerNormForwardContiguous(const std::shared_ptr<Tensor> &input,
-                           const std::shared_ptr<Tensor> &weight,
-                           const std::shared_ptr<Tensor> &bias,
-                           const float eps) {
-  /*
-      x: [bs, seq_len, embed_dim]
-      -> LayerNorm (w: [embed_dim], b: [embed_dim])
-      -> o: [bs, seq_len, embed_dim]
-  */
-  // TODO(dcj): LayerNorm shall support arbitrary dimensions, not just 3D
-  // tensors.
   CHECK_EQ(input->Dims().size(), 3);
+  CHECK_EQ(weight->Dims().size(), 1);
+  CHECK_EQ(bias->Dims().size(), 1);
   CHECK_LE(input->Dims()[2], weight->Dims()[0]);
   CHECK_LE(input->Dims()[2], bias->Dims()[0]);
 
-  const int batch_size = input->Dims()[0];
-  const int max_seqlen = input->Dims()[1];
-  const int embed_dim = input->Dims()[2];
+  const int64_t batch_size = input->Dims()[0];
+  const int64_t max_seqlen = input->Dims()[1];
+  const int64_t embed_dim = input->Dims()[2];
 
   auto output = std::make_shared<Tensor>(
       std::vector<int64_t>{batch_size, max_seqlen, embed_dim},
-      DataType::kFLOAT32);
-  auto mean = std::make_shared<Tensor>(
-      std::vector<int64_t>{batch_size, max_seqlen}, DataType::kFLOAT32);
-  auto rstd = std::make_shared<Tensor>(
-      std::vector<int64_t>{batch_size, max_seqlen}, DataType::kFLOAT32);
-  mean->Fill(0.0);
-  rstd->Fill(0.0);
+      DataType::kFLOAT32, input->GetDevice());
+  auto mean =
+      std::make_shared<Tensor>(std::vector<int64_t>{batch_size, max_seqlen},
+                               DataType::kFLOAT32, input->GetDevice());
+  auto rstd =
+      std::make_shared<Tensor>(std::vector<int64_t>{batch_size, max_seqlen},
+                               DataType::kFLOAT32, input->GetDevice());
 
-  for (int b = 0; b < batch_size; ++b) {
-    for (int t = 0; t < max_seqlen; ++t) {
+  const auto &in_strides = input->Strides();
+  const auto &w_strides = weight->Strides();
+  const auto &b_strides = bias->Strides();
+  const float *in_data = static_cast<const float *>(input->DataPtr());
+  const float *w_data = static_cast<const float *>(weight->DataPtr());
+  const float *b_data = static_cast<const float *>(bias->DataPtr());
+  float *out_data = static_cast<float *>(output->DataPtr());
+  float *mean_data = static_cast<float *>(mean->DataPtr());
+  float *rstd_data = static_cast<float *>(rstd->DataPtr());
+
+  for (int64_t b = 0; b < batch_size; ++b) {
+    for (int64_t t = 0; t < max_seqlen; ++t) {
+      const int64_t token_base = b * in_strides[0] + t * in_strides[1];
       float m = 0.0f;
-      for (int i = 0; i < embed_dim; ++i) {
-        m += static_cast<float *>(
-            input->DataPtr())[b * max_seqlen * embed_dim + t * embed_dim + i];
+      for (int64_t i = 0; i < embed_dim; ++i) {
+        m += in_data[token_base + i * in_strides[2]];
       }
-      m = m / embed_dim;
+      m /= static_cast<float>(embed_dim);
 
       float v = 0.0f;
-      for (int i = 0; i < embed_dim; ++i) {
-        float xshift =
-            static_cast<float *>(input->DataPtr())[b * max_seqlen * embed_dim +
-                                                   t * embed_dim + i] -
-            m;
+      for (int64_t i = 0; i < embed_dim; ++i) {
+        const float xshift = in_data[token_base + i * in_strides[2]] - m;
         v += xshift * xshift;
       }
-      v = v / embed_dim;
+      v /= static_cast<float>(embed_dim);
+      const float s = 1.0f / sqrtf(v + eps);
 
-      float s = 1.0f / sqrtf(v + eps);
-
-      for (int i = 0; i < embed_dim; ++i) {
-        float n = (s * (static_cast<float *>(
-                            input->DataPtr())[b * max_seqlen * embed_dim +
-                                              t * embed_dim + i] -
-                        m));  // normalize
-        float o = n * static_cast<float *>(weight->DataPtr())[i] +
-                  static_cast<float *>(bias->DataPtr())[i];  // scale and shift
-        static_cast<float *>(
-            output->DataPtr())[b * max_seqlen * embed_dim + t * embed_dim + i] =
-            o;  // write
+      for (int64_t i = 0; i < embed_dim; ++i) {
+        const float n = s * (in_data[token_base + i * in_strides[2]] - m);
+        const float o = n * w_data[i * w_strides[0]] + b_data[i * b_strides[0]];
+        const int64_t out_offset = (b * max_seqlen + t) * embed_dim + i;
+        out_data[out_offset] = o;
       }
-      // cache the mean and rstd for the backward pass later
-      static_cast<float *>(mean->DataPtr())[b * max_seqlen + t] = m;
-      static_cast<float *>(rstd->DataPtr())[b * max_seqlen + t] = s;
+      const int64_t stat_offset = b * max_seqlen + t;
+      mean_data[stat_offset] = m;
+      rstd_data[stat_offset] = s;
     }
   }
 
+  RecordNative("LayerNormForward", *input);
   return {output, mean, rstd};
 }
-}  // namespace
-
-namespace {
-std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-           std::shared_ptr<Tensor>>
-LayerNormBackwardContiguous(const std::shared_ptr<Tensor> &input,
-                            const std::shared_ptr<Tensor> &weight,
-                            const std::shared_ptr<Tensor> &bias,
-                            const std::shared_ptr<Tensor> &mean,
-                            const std::shared_ptr<Tensor> &rstd,
-                            const std::shared_ptr<Tensor> &grad_output);
-}  // namespace
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
@@ -128,102 +104,84 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
                   const std::shared_ptr<Tensor> &mean,
                   const std::shared_ptr<Tensor> &rstd,
                   const std::shared_ptr<Tensor> &grad_output) {
-  // 非连续输入/梯度先在入口物化（回退路径，Feedback 记录）
-  return LayerNormBackwardContiguous(
-      input->ContiguousForOp("LayerNormBackward"),
-      weight->ContiguousForOp("LayerNormBackward"),
-      bias->ContiguousForOp("LayerNormBackward"),
-      mean->ContiguousForOp("LayerNormBackward"),
-      rstd->ContiguousForOp("LayerNormBackward"),
-      grad_output->ContiguousForOp("LayerNormBackward"));
-}
-
-namespace {
-std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-           std::shared_ptr<Tensor>>
-LayerNormBackwardContiguous(const std::shared_ptr<Tensor> &input,
-                            const std::shared_ptr<Tensor> &weight,
-                            const std::shared_ptr<Tensor> &bias,
-                            const std::shared_ptr<Tensor> &mean,
-                            const std::shared_ptr<Tensor> &rstd,
-                            const std::shared_ptr<Tensor> &grad_output) {
   CHECK_EQ(input->Dims().size(), 3);
+  CHECK_EQ(weight->Dims().size(), 1);
+  CHECK_EQ(bias->Dims().size(), 1);
   CHECK_LE(input->Dims()[2], weight->Dims()[0]);
   CHECK_LE(input->Dims()[2], bias->Dims()[0]);
   CHECK_NE(mean, nullptr);
   CHECK_NE(rstd, nullptr);
 
-  const int batch_size = input->Dims()[0];
-  const int max_seqlen = input->Dims()[1];
-  const int embed_dim = input->Dims()[2];
+  const int64_t batch_size = input->Dims()[0];
+  const int64_t max_seqlen = input->Dims()[1];
+  const int64_t embed_dim = input->Dims()[2];
 
-  auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
-  auto grad_weight =
-      std::make_shared<Tensor>(weight->Dims(), DataType::kFLOAT32);
-  auto grad_bias = std::make_shared<Tensor>(bias->Dims(), DataType::kFLOAT32);
+  auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                             input->GetDevice());
+  auto grad_weight = std::make_shared<Tensor>(
+      weight->Dims(), DataType::kFLOAT32, input->GetDevice());
+  auto grad_bias = std::make_shared<Tensor>(bias->Dims(), DataType::kFLOAT32,
+                                            input->GetDevice());
 
-  grad_input->Fill(0.0);
-  grad_weight->Fill(0.0);
-  grad_bias->Fill(0.0);
+  grad_input->Fill(0.0f);
+  grad_weight->Fill(0.0f);
+  grad_bias->Fill(0.0f);
 
-  for (int b = 0; b < batch_size; ++b) {
-    for (int t = 0; t < max_seqlen; ++t) {
-      float mean_bt = static_cast<float *>(mean->DataPtr())[b * max_seqlen + t];
-      float rstd_bt = static_cast<float *>(rstd->DataPtr())[b * max_seqlen + t];
+  const auto &in_strides = input->Strides();
+  const auto &w_strides = weight->Strides();
+  const auto &go_strides = grad_output->Strides();
+  const auto &mean_strides = mean->Strides();
+  const auto &rstd_strides = rstd->Strides();
+  const float *in_data = static_cast<const float *>(input->DataPtr());
+  const float *w_data = static_cast<const float *>(weight->DataPtr());
+  const float *go_data = static_cast<const float *>(grad_output->DataPtr());
+  const float *mean_data = static_cast<const float *>(mean->DataPtr());
+  const float *rstd_data = static_cast<const float *>(rstd->DataPtr());
+  float *gi_data = static_cast<float *>(grad_input->DataPtr());
+  float *gw_data = static_cast<float *>(grad_weight->DataPtr());
+  float *gb_data = static_cast<float *>(grad_bias->DataPtr());
 
-      // first: two reduce operations
+  for (int64_t b = 0; b < batch_size; ++b) {
+    for (int64_t t = 0; t < max_seqlen; ++t) {
+      const int64_t stat_offset = b * mean_strides[0] + t * mean_strides[1];
+      const int64_t rstd_offset = b * rstd_strides[0] + t * rstd_strides[1];
+      const float mean_bt = mean_data[stat_offset];
+      const float rstd_bt = rstd_data[rstd_offset];
+      const int64_t in_token = b * in_strides[0] + t * in_strides[1];
+      const int64_t go_token = b * go_strides[0] + t * go_strides[1];
+
       float dnorm_mean = 0.0f;
       float dnorm_norm_mean = 0.0f;
-      for (int i = 0; i < embed_dim; ++i) {
-        float norm_bti =
-            (static_cast<float *>(input->DataPtr())[b * max_seqlen * embed_dim +
-                                                    t * embed_dim + i] -
-             mean_bt) *
-            rstd_bt;
-        float dnorm_i = static_cast<float *>(weight->DataPtr())[i] *
-                        static_cast<float *>(
-                            grad_output->DataPtr())[b * max_seqlen * embed_dim +
-                                                    t * embed_dim + i];
+      for (int64_t i = 0; i < embed_dim; ++i) {
+        const float norm_bti =
+            (in_data[in_token + i * in_strides[2]] - mean_bt) * rstd_bt;
+        const float dnorm_i =
+            w_data[i * w_strides[0]] * go_data[go_token + i * go_strides[2]];
         dnorm_mean += dnorm_i;
         dnorm_norm_mean += dnorm_i * norm_bti;
       }
-      dnorm_mean = dnorm_mean / embed_dim;
-      dnorm_norm_mean = dnorm_norm_mean / embed_dim;
+      dnorm_mean /= static_cast<float>(embed_dim);
+      dnorm_norm_mean /= static_cast<float>(embed_dim);
 
-      // now iterate again and accumulate all the gradients
-      for (int i = 0; i < embed_dim; ++i) {
-        float norm_bti =
-            (static_cast<float *>(input->DataPtr())[b * max_seqlen * embed_dim +
-                                                    t * embed_dim + i] -
-             mean_bt) *
-            rstd_bt;
-        float dnorm_i = static_cast<float *>(weight->DataPtr())[i] *
-                        static_cast<float *>(
-                            grad_output->DataPtr())[b * max_seqlen * embed_dim +
-                                                    t * embed_dim + i];
-        // gradient contribution to bias
-        static_cast<float *>(grad_bias->DataPtr())[i] += static_cast<float *>(
-            grad_output
-                ->DataPtr())[b * max_seqlen * embed_dim + t * embed_dim + i];
-        // gradient contribution to weight
-        static_cast<float *>(grad_weight->DataPtr())[i] +=
-            norm_bti * static_cast<float *>(
-                           grad_output->DataPtr())[b * max_seqlen * embed_dim +
-                                                   t * embed_dim + i];
-        // gradient contribution to input
-        float dval = 0.0f;
-        dval += dnorm_i;                     // term 1
-        dval -= dnorm_mean;                  // term 2
-        dval -= norm_bti * dnorm_norm_mean;  // term 3
-        dval *= rstd_bt;                     // final scale
-        static_cast<float *>(grad_input->DataPtr())[b * max_seqlen * embed_dim +
-                                                    t * embed_dim + i] += dval;
+      const int64_t out_token = (b * max_seqlen + t) * embed_dim;
+      for (int64_t i = 0; i < embed_dim; ++i) {
+        const float norm_bti =
+            (in_data[in_token + i * in_strides[2]] - mean_bt) * rstd_bt;
+        const float go_val = go_data[go_token + i * go_strides[2]];
+        const float dnorm_i = w_data[i * w_strides[0]] * go_val;
+        gb_data[i] += go_val;
+        gw_data[i] += norm_bti * go_val;
+        const float dval =
+            (dnorm_i - dnorm_mean - norm_bti * dnorm_norm_mean) * rstd_bt;
+        gi_data[out_token + i] += dval;
       }
     }
   }
+
+  RecordNative("LayerNormBackward", *input);
   return {grad_input, grad_weight, grad_bias};
 }
-}  // namespace
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_LAYERNORM_KERNEL(kernel_name)                     \

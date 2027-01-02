@@ -1,11 +1,14 @@
 #include "infini_train/include/autograd/linear.h"
 
+#include <cstdlib>
 #include <ostream>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -33,9 +36,36 @@ std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features) {
-  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {grad_output->GetDevice().type(), "LinearBackwardWeight"}, input,
-      grad_output, transpose, in_features, out_features);
+  const auto device = grad_output->GetDevice().type();
+  auto &dispatcher = Dispatcher::Instance();
+  // Only narrow gates. Bound FP64 partials to 32 MiB and keep all other
+  // projections on the original backend path.
+  constexpr int64_t kMaxPartials = (32 << 20) / sizeof(double);
+  const bool accurate =
+      device == Device::DeviceType::kPrivateUse1 &&
+      input->GetDevice() == grad_output->GetDevice() && transpose &&
+      in_features > 0 && out_features > 0 && out_features <= 16 &&
+      input->Dtype() == DataType::kFLOAT32 &&
+      grad_output->Dtype() == DataType::kFLOAT32 && input->Dims().size() >= 2 &&
+      grad_output->Dims().size() >= 2 &&
+      (input->NumElements() / in_features + 63) / 64 <=
+          static_cast<std::size_t>(kMaxPartials / in_features / out_features) &&
+      !dispatcher.HasKernel({device, "StridedCopy"}) &&
+      dispatcher.HasKernel({device, "AccurateGateBackward"}) &&
+      std::getenv("INFINI_TRAIN_DISABLE_ORDERED_GATE") == nullptr;
+  if (accurate) {
+    constexpr auto kOp = "LinearBackwardWeight";
+    feedback::StrideFeedback::Instance().RecordDecision(
+        kOp, "ordered narrow projection");
+    auto x = input->ContiguousForOp(kOp);
+    auto dy = grad_output->ContiguousForOp(kOp);
+    return dispatcher.GetKernel({device, "AccurateGateBackward"})
+        .Call<std::shared_ptr<Tensor>>(x, dy, transpose, in_features,
+                                       out_features);
+  }
+  return dispatcher.Call<std::shared_ptr<Tensor>>(
+      {device, "LinearBackwardWeight"}, input, grad_output, transpose,
+      in_features, out_features);
 }
 
 std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,

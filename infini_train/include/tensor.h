@@ -162,6 +162,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> SplitWithSizes(
+      const std::vector<int64_t> &sizes, int dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
@@ -194,11 +196,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
   // 自身是否为共享 Storage 的视图（含偏移、非连续布局或对外暴露的子区域）。
   // 把任意布局的自身整理为逻辑连续的新 Tensor（不参与 Autograd）。
-  std::shared_ptr<Tensor> CopiedContiguous() const;
+  std::shared_ptr<Tensor> CopiedContiguous(
+      const char *op_name = "CopiedContiguous",
+      const char *reason = "explicit copy") const;
   // 算子入口的布局协商：已连续时原样返回（native 路径）；否则物化连续副本
   // 并记录 Feedback 回退原因（未适配 stride 的 Kernel 的安全回退路径）。
   std::shared_ptr<Tensor> ContiguousForOp(const char *op_name) const;
   bool IsView() const;
+  bool HasUniqueStorage() const;
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);

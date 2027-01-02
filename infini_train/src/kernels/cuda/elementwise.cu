@@ -1,5 +1,9 @@
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <numeric>
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/common/common.h"
@@ -49,6 +53,9 @@ struct BroadcastMeta {
   int64_t out_strides[kMaxBroadcastDims];
   int64_t a_shape[kMaxBroadcastDims];
   int64_t b_shape[kMaxBroadcastDims];
+  // grad_b 恒为新建的连续张量：b 可以按任意 strides 被读取，但它的梯度
+  // 写入位置始终按 b_shape 的连续布局计算（与读取偏移区分开）。
+  int64_t b_grad_strides[kMaxBroadcastDims];
 };
 
 // Build a BroadcastMeta on the host from input/output dim vectors. Right-aligns
@@ -78,6 +85,47 @@ inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
     m.out_strides[i] = out_str[i];
     m.a_shape[i] = a_shape[i];
     m.b_shape[i] = b_shape[i];
+    m.b_grad_strides[i] = b_str[i];
+  }
+  return m;
+}
+
+// 与 MakeBroadcastMeta 相同，但 a/b 的 strides 直接取张量的真实布局，因此
+// 非连续的操作数无需先物化成连续副本，就能进入同一套 BroadcastMeta 内核。
+// size==1 的广播维步长记 0；grad_b 的写入仍按 b_shape 的连续步长计算。
+inline BroadcastMeta MakeBroadcastMetaStrided(
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &a_strides,
+    const std::vector<int64_t> &b_dims, const std::vector<int64_t> &b_strides,
+    const std::vector<int64_t> &out_dims) {
+  BroadcastMeta m{};
+  const int ndim = static_cast<int>(out_dims.size());
+  CHECK_LE(ndim, kMaxBroadcastDims)
+      << "Broadcast ndim exceeds kMaxBroadcastDims (" << kMaxBroadcastDims
+      << ")";
+  m.ndim = ndim;
+  CHECK_LE(a_dims.size(), out_dims.size());
+  CHECK_LE(b_dims.size(), out_dims.size());
+  CHECK_EQ(a_dims.size(), a_strides.size());
+  CHECK_EQ(b_dims.size(), b_strides.size());
+
+  std::vector<int64_t> a_shape(ndim, 1), b_shape(ndim, 1);
+  std::vector<int64_t> a_str(ndim, 0), b_str(ndim, 0);
+  std::copy_backward(a_dims.begin(), a_dims.end(), a_shape.end());
+  std::copy_backward(b_dims.begin(), b_dims.end(), b_shape.end());
+  std::copy_backward(a_strides.begin(), a_strides.end(), a_str.end());
+  std::copy_backward(b_strides.begin(), b_strides.end(), b_str.end());
+
+  const auto out_str = ComputeStrides(out_dims);
+  // 右对齐后的 b_shape 的连续步长即 grad_b（连续张量）的线性下标映射。
+  const auto b_grad_str = ComputeStrides(b_shape);
+
+  for (int i = 0; i < ndim; ++i) {
+    m.a_shape[i] = a_shape[i];
+    m.b_shape[i] = b_shape[i];
+    m.a_strides[i] = a_shape[i] == 1 ? 0 : a_str[i];
+    m.b_strides[i] = b_shape[i] == 1 ? 0 : b_str[i];
+    m.out_strides[i] = out_str[i];
+    m.b_grad_strides[i] = b_grad_str[i];
   }
   return m;
 }
@@ -259,6 +307,21 @@ inline bool ShapesEqual(const std::vector<int64_t> &a,
   }
   for (size_t i = 0; i < a.size(); ++i) {
     if (a[i] != b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 判断 dims 能否按右对齐广播规则映射到 out_dims（每一维等于 1 或相等）。
+inline bool CanBroadcastInto(const std::vector<int64_t> &out_dims,
+                             const std::vector<int64_t> &dims) {
+  if (dims.size() > out_dims.size()) {
+    return false;
+  }
+  const size_t shift = out_dims.size() - dims.size();
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] != 1 && dims[i] != out_dims[shift + i]) {
       return false;
     }
   }
@@ -616,21 +679,24 @@ __global__ void BinaryBackwardBhistPass1Kernel(
   const size_t total_threads = (size_t)gridDim.x * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < numel; idx += total_threads) {
-    // Linearized offset for B under general broadcasting.
+    // B 的读取偏移（真实 strides）与直方图 bin（grad_b 连续下标）分开算。
     const int64_t b_off = CalcOffset(idx, meta.ndim, meta.b_strides,
                                      meta.b_shape, meta.out_strides);
-    const int bin = static_cast<int>(b_off);  // assume K fits in a 32-bit int
-    const int pbin = bin + (bin >> 5);        // apply padding mapping
+    const int64_t b_grad_off = CalcOffset(idx, meta.ndim, meta.b_grad_strides,
+                                          meta.b_shape, meta.out_strides);
+    const int bin =
+        static_cast<int>(b_grad_off);   // assume K fits in a 32-bit int
+    const int pbin = bin + (bin >> 5);  // apply padding mapping
 
     // Compute the offset for A under broadcasting.
     const int64_t a_off = CalcOffset(idx, meta.ndim, meta.a_strides,
                                      meta.a_shape, meta.out_strides);
 
     const T a = inA ? inA[a_off] : T(0);
-    const T b = inB ? inB[bin] : T(0);  // B is indexed via the flattened bin
+    const T b = inB ? inB[b_off] : T(0);  // B 按真实 strides 读取
 
     // A is not broadcast, so gradients can be written directly.
-    outA[a_off] = Mul<T>(grad_out[idx], fn_a(a, b));
+    outA[idx] = Mul<T>(grad_out[idx], fn_a(a, b));
 
     // Accumulate B's contribution into the shared histogram using float
     // precision.
@@ -799,7 +865,9 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   size_t idx = blockIdx.x * blockDim.x + tid;
   bool in_bounds = (idx < num_elements);
 
-  int64_t a_offset = 0, b_offset = 0;
+  // a_offset/b_offset 用于按真实 strides 读输入；b_grad_offset 是 grad_b 的
+  // 连续下标（原子累加目标）；grad_a 与输出同形，逐元素按线性下标直写。
+  int64_t a_offset = 0, b_offset = 0, b_grad_offset = 0;
   T a_val = T(0), b_val = T(0);
   float grad_val = 0.0f;
 
@@ -808,9 +876,11 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
                           meta.out_strides);
     b_offset = CalcOffset(idx, meta.ndim, meta.b_strides, meta.b_shape,
                           meta.out_strides);
+    b_grad_offset = CalcOffset(idx, meta.ndim, meta.b_grad_strides,
+                               meta.b_shape, meta.out_strides);
     a_val = input_a ? input_a[a_offset] : T(0);
     b_val = input_b ? input_b[b_offset] : T(0);
-    output_a[a_offset] = Mul<T>(grad_output[idx], fn_a(a_val, b_val));
+    output_a[idx] = Mul<T>(grad_output[idx], fn_a(a_val, b_val));
     grad_val =
         common::cuda::Cast<float>(Mul<T>(grad_output[idx], fn_b(a_val, b_val)));
   }
@@ -835,7 +905,7 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   // lanes with zero gradients. Use the active mask only to select valid offsets
   // so warp_uniform agrees across all lanes before Sum.
   const int64_t common_offset =
-      __shfl_sync(logical_lane_mask, b_offset, leader, kLogicalWarpSize);
+      __shfl_sync(logical_lane_mask, b_grad_offset, leader, kLogicalWarpSize);
 
   bool warp_uniform = true;
   for (int i = 0; i < kLogicalWarpSize; ++i) {
@@ -843,7 +913,7 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
       continue;
     }
     const int64_t offset_i =
-        __shfl_sync(logical_lane_mask, b_offset, i, kLogicalWarpSize);
+        __shfl_sync(logical_lane_mask, b_grad_offset, i, kLogicalWarpSize);
     if (offset_i != common_offset) {
       warp_uniform = false;
       break;
@@ -861,7 +931,7 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   } else if (in_bounds) {
     // FIXME(lzm): atomicAdd is much slower for bf16 and half compared to float,
     // needs further optimization
-    atomicAdd(&output_b[b_offset], common::cuda::Cast<T>(grad_val));
+    atomicAdd(&output_b[b_grad_offset], common::cuda::Cast<T>(grad_val));
   }
 }
 
@@ -888,8 +958,9 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   // Padding: insert one slot per 32 threads to avoid bank conflicts.
   const int padded_tid = tid + (tid >> 5);
 
-  // Each thread calculates its own a_offset and b_offset
-  int64_t a_offset = 0, b_offset = 0;
+  // Each thread calculates its own a_offset / b_offset (reads) and
+  // b_grad_offset (contiguous index into grad_b).
+  int64_t a_offset = 0, b_offset = 0, b_grad_offset = 0;
   float grad_val = 0.0f;
   T a_val = T(0), b_val = T(0);
 
@@ -898,19 +969,21 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
                           meta.out_strides);
     b_offset = CalcOffset(global_idx, meta.ndim, meta.b_strides, meta.b_shape,
                           meta.out_strides);
+    b_grad_offset = CalcOffset(global_idx, meta.ndim, meta.b_grad_strides,
+                               meta.b_shape, meta.out_strides);
 
     a_val = input_a ? input_a[a_offset] : T(0);
     b_val = input_b ? input_b[b_offset] : T(0);
 
-    // Compute gradient contribution for output_a
-    output_a[a_offset] = Mul<T>(grad_output[global_idx], fn_a(a_val, b_val));
+    // Compute gradient contribution for output_a (grad_a is out-shaped).
+    output_a[global_idx] = Mul<T>(grad_output[global_idx], fn_a(a_val, b_val));
     // Store gradient contribution for output_b in float for accumulation
     grad_val = common::cuda::Cast<float>(
         Mul<T>(grad_output[global_idx], fn_b(a_val, b_val)));
   }
 
   // Store partial results in shared memory.
-  s_offset[padded_tid] = in_bounds ? b_offset : -1;
+  s_offset[padded_tid] = in_bounds ? b_grad_offset : -1;
   s_grad[padded_tid] = grad_val;
 
   __syncthreads();
@@ -972,7 +1045,7 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
                     const std::vector<int64_t> &a_dims,
                     const std::vector<int64_t> &b_dims,
                     const std::shared_ptr<Tensor> &grad_output,
-                    const Inputs &...inputs) {
+                    const BroadcastMeta &meta, const Inputs &...inputs) {
   auto device = output_a->GetDevice();
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
                            infini_train::core::GetDeviceGuardImpl(device.type())
@@ -1039,9 +1112,8 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   // Broadcast path: pass strides/shapes by value via kernel parameter memory.
   // This avoids the per-call cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that
   // previously dominated the host-side jitter floor (especially under LoRA
-  // training).
-  BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
-
+  // training). `meta` is built by the caller: contiguous strides for the
+  // materialized path, real tensor strides for the zero-copy path.
   if constexpr (std::is_same_v<T, float>) {
     LaunchKernel<T>(
         [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
@@ -1213,6 +1285,35 @@ void LaunchBinaryForwardStrided(Func func,
       static_cast<T *>(output->DataPtr()), func, meta, outer_count,
       static_cast<const T *>(a->DataPtr()),
       static_cast<const T *>(b->DataPtr()));
+}
+
+// 广播前向的原生 stride 路径：沿用原来的 BroadcastMeta 内核与一维 grid，
+// 只把 meta 里的 strides 换成 a/b 的真实布局，因此不再需要先物化连续副本。
+template <typename T, typename Func>
+void LaunchBinaryForwardBroadcastStrided(Func func,
+                                         const std::shared_ptr<Tensor> &output,
+                                         const std::shared_ptr<Tensor> &a,
+                                         const std::shared_ptr<Tensor> &b) {
+  const size_t num_elements = output->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
+  auto device = output->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+  const BroadcastMeta meta = MakeBroadcastMetaStrided(
+      a->Dims(), a->Strides(), b->Dims(), b->Strides(), output->Dims());
+  LaunchKernel<T>(
+      [=](dim3 grid, dim3 block, size_t /*offset*/, const T *a_ptr,
+          const T *b_ptr) {
+        BinaryForwardKernel<T, Func><<<grid, block, 0, cuda_stream>>>(
+            static_cast<T *>(output->DataPtr()), func, meta, a_ptr, b_ptr,
+            num_elements);
+      },
+      output, a, b);
 }
 
 template <typename T, typename FuncA, typename FuncB>
@@ -1396,13 +1497,24 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
       std::make_shared<Tensor>(a->Dims(), promoted_type, a->GetDevice());
 
   // 无广播且存在非连续输入：a/b 按各自 strides 直接取值，输出写连续布局。
-  const bool strides_native =
+  const bool shapes_equal =
       ShapesEqual(a_promoted->Dims(), b_promoted->Dims()) &&
+      ShapesEqual(a_promoted->Dims(), output->Dims());
+  const bool any_strided =
+      !a_promoted->IsContiguous() || !b_promoted->IsContiguous();
+  const bool strides_native = shapes_equal && any_strided;
+  // 广播且存在非连续输入：仍走原来的 BroadcastMeta 内核（一维 grid +
+  // CalcOffset），但 meta 直接用 a/b 的真实 strides，去掉物化拷贝。
+  const bool broadcast_native =
+      !shapes_equal && any_strided &&
       ShapesEqual(a_promoted->Dims(), output->Dims()) &&
-      (!a_promoted->IsContiguous() || !b_promoted->IsContiguous());
+      CanBroadcastInto(output->Dims(), b_promoted->Dims());
   if (strides_native) {
     RecordNativeStride("ElementwiseBinaryForward", !a->IsContiguous() ? *a : *b,
                        "strided elementwise");
+  } else if (broadcast_native) {
+    RecordNativeStride("ElementwiseBinaryForward", !a->IsContiguous() ? *a : *b,
+                       "strided broadcast elementwise");
   } else {
     // 广播路径按连续布局假设实现，非连续输入先物化（回退路径会记录）。
     a_promoted = a_promoted->ContiguousForOp("ElementwiseBinaryForward");
@@ -1414,6 +1526,9 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
                       if (strides_native) {
                         LaunchBinaryForwardStrided<float>(
                             binary_fn, output, a_promoted, b_promoted);
+                      } else if (broadcast_native) {
+                        LaunchBinaryForwardBroadcastStrided<float>(
+                            binary_fn, output, a_promoted, b_promoted);
                       } else {
                         LaunchForward<float>(binary_fn, output, a_promoted,
                                              b_promoted);
@@ -1423,6 +1538,9 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
                       if (strides_native) {
                         LaunchBinaryForwardStrided<nv_bfloat16>(
                             binary_fn, output, a_promoted, b_promoted);
+                      } else if (broadcast_native) {
+                        LaunchBinaryForwardBroadcastStrided<nv_bfloat16>(
+                            binary_fn, output, a_promoted, b_promoted);
                       } else {
                         LaunchForward<nv_bfloat16>(binary_fn, output,
                                                    a_promoted, b_promoted);
@@ -1431,6 +1549,9 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
     DISPATCH_CASE(WRAP(
                       if (strides_native) {
                         LaunchBinaryForwardStrided<int64_t>(
+                            binary_fn, output, a_promoted, b_promoted);
+                      } else if (broadcast_native) {
+                        LaunchBinaryForwardBroadcastStrided<int64_t>(
                             binary_fn, output, a_promoted, b_promoted);
                       } else {
                         LaunchForward<int64_t>(binary_fn, output, a_promoted,
@@ -1497,13 +1618,23 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
 
   // 无广播（a/b/grad_output 逐元素对齐）且存在非连续输入时，直接按各自
   // strides 读入，grad_a/grad_b 是新建的连续张量，可以线性下标写出。
-  const bool strides_native =
-      !needs_broadcast && (!grad_output_promoted->IsContiguous() ||
+  const bool any_strided = !grad_output_promoted->IsContiguous() ||
                            (a_promoted && !a_promoted->IsContiguous()) ||
-                           (b_promoted && !b_promoted->IsContiguous()));
+                           (b_promoted && !b_promoted->IsContiguous());
+  const bool strides_native = !needs_broadcast && any_strided;
+  // 广播且存在非连续输入：保留原 warp/block reduction 内核及其约定
+  // （grad_a 与输出同形直写、grad_b 原子累加），只把 meta 的 strides 换成
+  // 真实布局。要求 grad_output 连续（下游梯度通常已连续）。
+  const bool broadcast_native =
+      needs_broadcast && any_strided && grad_output_promoted->IsContiguous() &&
+      ShapesEqual(a_dims, grad_output_promoted->Dims()) &&
+      CanBroadcastInto(a_dims, b_dims);
   if (strides_native) {
     RecordNativeStride("ElementwiseBinaryBackward", *grad_output,
                        "strided elementwise");
+  } else if (broadcast_native) {
+    RecordNativeStride("ElementwiseBinaryBackward", *grad_output,
+                       "strided broadcast elementwise");
   } else {
     // 广播归约路径按连续布局假设实现，非连续输入先物化（回退路径会记录）。
     grad_output_promoted =
@@ -1516,6 +1647,22 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     }
   }
 
+  // 广播内核的元数据：原生路径用真实 strides，回退路径按连续布局。
+  BroadcastMeta broadcast_meta{};
+  if (!strides_native) {
+    if (broadcast_native) {
+      const std::vector<int64_t> a_strides =
+          a_promoted ? a_promoted->Strides() : ComputeStrides(a_dims);
+      const std::vector<int64_t> b_strides =
+          b_promoted ? b_promoted->Strides() : ComputeStrides(b_dims);
+      broadcast_meta = MakeBroadcastMetaStrided(
+          a_dims, a_strides, b_dims, b_strides, grad_output_promoted->Dims());
+    } else {
+      broadcast_meta =
+          MakeBroadcastMeta(a_dims, b_dims, grad_output_promoted->Dims());
+    }
+  }
+
   switch (promoted_type) {
     DISPATCH_CASE(WRAP({
                     if (strides_native) {
@@ -1524,31 +1671,39 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
                           a_promoted, b_promoted);
                     } else {
                       if (needs_broadcast) {
-                        grad_a->Fill(0.0f);
+                        // 原生广播路径 grad_a 逐元素直写，无需清零；
+                        // grad_b 走原子累加，必须清零。
+                        if (!broadcast_native) {
+                          grad_a->Fill(0.0f);
+                        }
                         grad_b->Fill(0.0f);
                       }
                       LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
                                             b_dims, grad_output_promoted,
-                                            a_promoted, b_promoted);
+                                            broadcast_meta, a_promoted,
+                                            b_promoted);
                     }
                   }),
                   DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP({
-                    if (strides_native) {
-                      LaunchBinaryBackwardStrided<nv_bfloat16>(
-                          fn_a, fn_b, grad_a, grad_b, grad_output_promoted,
-                          a_promoted, b_promoted);
-                    } else {
-                      if (needs_broadcast) {
-                        grad_a->Fill(0.0f);
-                        grad_b->Fill(0.0f);
-                      }
-                      LaunchBackward<nv_bfloat16>(
-                          fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
-                          grad_output_promoted, a_promoted, b_promoted);
-                    }
-                  }),
-                  DataType::kBFLOAT16)
+    DISPATCH_CASE(
+        WRAP({
+          if (strides_native) {
+            LaunchBinaryBackwardStrided<nv_bfloat16>(fn_a, fn_b, grad_a, grad_b,
+                                                     grad_output_promoted,
+                                                     a_promoted, b_promoted);
+          } else {
+            if (needs_broadcast) {
+              if (!broadcast_native) {
+                grad_a->Fill(0.0f);
+              }
+              grad_b->Fill(0.0f);
+            }
+            LaunchBackward<nv_bfloat16>(fn_a, fn_b, grad_a, grad_b, a_dims,
+                                        b_dims, grad_output_promoted,
+                                        broadcast_meta, a_promoted, b_promoted);
+          }
+        }),
+        DataType::kBFLOAT16)
       // FIXME(zbl): AtomicAdd does not support int64_t
       // DISPATCH_CASE(WRAP({
       //                   grad_a->Fill(0.0);
@@ -1867,9 +2022,80 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// A contiguous right-aligned suffix is a matrix of repeated rows. One
+// block owns each tile of columns, so grad_b never needs an atomic add.
+template <typename T, bool Multiply = false>
+__global__ void BinaryBackwardSuffixKernel(const T *grad, T *grad_a, T *grad_b,
+                                           int64_t rows, int64_t width,
+                                           const T *a = nullptr,
+                                           const T *b = nullptr) {
+  __shared__ float sums[8][32];
+  const int x = threadIdx.x;
+  const int y = threadIdx.y;
+  const int64_t col = static_cast<int64_t>(blockIdx.x) * blockDim.x + x;
+  float sum = 0.0f;
+  if (col < width) {
+    for (int64_t r = y; r < rows; r += blockDim.y) {
+      const int64_t i = r * width + col;
+      const T value = grad[i];
+      if constexpr (Multiply) {
+        grad_a[i] = value * b[col];
+        sum += value * a[i];
+      } else {
+        grad_a[i] = value;
+        sum += common::cuda::Cast<float>(value);
+      }
+    }
+  }
+  sums[y][x] = sum;
+  __syncthreads();
+  if (y == 0 && col < width) {
+    for (int i = 1; i < blockDim.y; ++i) {
+      sum += sums[i][x];
+    }
+    grad_b[col] = common::cuda::Cast<T>(sum);
+  }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  const auto dtype = grad_output->Dtype();
+  if (!b_dims.empty() && b_dims.size() < a_dims.size() &&
+      std::equal(b_dims.rbegin(), b_dims.rend(), a_dims.rbegin()) &&
+      grad_output->Dims() == a_dims && grad_output->IsContiguous() &&
+      grad_output->NumElements() > 0 &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)) {
+    const int64_t width = std::accumulate(
+        b_dims.begin(), b_dims.end(), int64_t{1}, std::multiplies<int64_t>());
+    const int64_t rows = grad_output->NumElements() / width;
+    // Keep narrow or very tall reductions on the general parallel path.
+    if (width >= 32 && width <= INT32_MAX && rows > 1 && rows <= 8192) {
+      const auto device = grad_output->GetDevice();
+      auto grad_a = std::make_shared<Tensor>(a_dims, dtype, device);
+      auto grad_b = std::make_shared<Tensor>(b_dims, dtype, device);
+      const auto stream =
+          dynamic_cast<core::cuda::CudaStream *>(
+              core::GetDeviceGuardImpl(device.type())->GetStream(device))
+              ->cuda_stream();
+      auto launch = [&]<typename T>() {
+        BinaryBackwardSuffixKernel<T>
+            <<<CEIL_DIV(width, 32), dim3(32, 8), 0, stream>>>(
+                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<T *>(grad_a->DataPtr()),
+                static_cast<T *>(grad_b->DataPtr()), rows, width);
+      };
+      if (dtype == DataType::kFLOAT32) {
+        launch.template operator()<float>();
+      } else {
+        launch.template operator()<nv_bfloat16>();
+      }
+      CUDA_CHECK(cudaGetLastError());
+      RecordNativeStride("ElementwiseBinaryBackward", *grad_output,
+                         "suffix add reduction");
+      return {grad_a, grad_b};
+    }
+  }
   auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
   return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
 }
@@ -1919,9 +2145,106 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// [N, D] * [N, 1]: a single block owns each scale gradient. In particular,
+// MoE routing must not depend on the arrival order of rounded atomic adds.
+template <typename T, typename Grad, int Threads>
+__global__ void MulBackwardRowScaleKernel(const Grad *grad, const T *a,
+                                          const T *b, T *grad_a, T *grad_b,
+                                          int64_t width, int64_t grad_row,
+                                          int64_t grad_col, int64_t a_row,
+                                          int64_t a_col, int64_t b_row) {
+  using Reduce = cub::BlockReduce<float, Threads>;
+  __shared__ typename Reduce::TempStorage storage;
+  const int64_t row = blockIdx.x;
+  const T scale = b[row * b_row];
+  float sum = 0.0f;
+  for (int64_t col = threadIdx.x; col < width; col += Threads) {
+    // Match BinaryBackward's cast to the saved operands' compute type,
+    // without materializing an FP32 upstream gradient as a BF16 tensor.
+    const T g = common::cuda::Cast<T>(grad[row * grad_row + col * grad_col]);
+    grad_a[row * width + col] = Mul<T>(g, scale);
+    sum += common::cuda::Cast<float>(g) *
+           common::cuda::Cast<float>(a[row * a_row + col * a_col]);
+  }
+  const float total = Reduce(storage).Sum(sum);
+  if (threadIdx.x == 0) {
+    grad_b[row] = common::cuda::Cast<T>(total);
+  }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  const auto &dims = a->Dims();
+  const auto dtype = a->Dtype();
+  const auto &scales = b->Dims();
+  const bool matrix = dims.size() == 2;
+  // RMSNorm's learned weight is shared across rows, unlike the per-row
+  // inverse RMS. Reduce over rows in a fixed order for each feature.
+  const bool suffix = dims.size() >= 2 && scales.size() == 1 &&
+                      scales.front() == dims.back() && dims.back() >= 32 &&
+                      dims.back() <= INT32_MAX && dtype == DataType::kFLOAT32 &&
+                      b->Dtype() == dtype && grad_output->Dtype() == dtype &&
+                      grad_output->Dims() == dims && a->IsContiguous() &&
+                      b->IsContiguous() && grad_output->IsContiguous() &&
+                      a->NumElements() / dims.back() > 1 &&
+                      a->NumElements() / dims.back() <= 8192;
+  // Higher ranks can share the matrix path when the leading dimensions
+  // collapse to contiguous rows, e.g. [B,T,D] * [B,T,1] in RMSNorm.
+  const bool row_scale =
+      dims.size() >= 2 && scales.size() == dims.size() && scales.back() == 1 &&
+      dims.back() >= 32 && dims.back() <= 8192 && b->NumElements() > 0 &&
+      b->NumElements() <= INT32_MAX && grad_output->Dims() == dims &&
+      std::equal(dims.begin(), dims.end() - 1, scales.begin()) &&
+      (matrix || (a->IsContiguous() && b->IsContiguous() &&
+                  grad_output->IsContiguous())) &&
+      dtype == b->Dtype() &&
+      (dtype == grad_output->Dtype() ||
+       grad_output->Dtype() == DataType::kFLOAT32) &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16);
+  if (row_scale || suffix) {
+    const auto device = grad_output->GetDevice();
+    auto grad_a = std::make_shared<Tensor>(dims, dtype, device);
+    auto grad_b = std::make_shared<Tensor>(b->Dims(), dtype, device);
+    const auto stream =
+        dynamic_cast<core::cuda::CudaStream *>(
+            core::GetDeviceGuardImpl(device.type())->GetStream(device))
+            ->cuda_stream();
+    auto launch = [&]<typename T, typename Grad>() {
+      constexpr int threads = 256;
+      const int64_t width = dims.back();
+      MulBackwardRowScaleKernel<T, Grad, threads>
+          <<<b->NumElements(), threads, 0, stream>>>(
+              static_cast<const Grad *>(grad_output->DataPtr()),
+              static_cast<const T *>(a->DataPtr()),
+              static_cast<const T *>(b->DataPtr()),
+              static_cast<T *>(grad_a->DataPtr()),
+              static_cast<T *>(grad_b->DataPtr()), width,
+              matrix ? grad_output->Strides()[0] : width,
+              grad_output->Strides().back(), matrix ? a->Strides()[0] : width,
+              a->Strides().back(), matrix ? b->Strides()[0] : 1);
+    };
+    if (suffix) {
+      const int64_t width = dims.back();
+      BinaryBackwardSuffixKernel<float, true>
+          <<<CEIL_DIV(width, 32), dim3(32, 8), 0, stream>>>(
+              static_cast<const float *>(grad_output->DataPtr()),
+              static_cast<float *>(grad_a->DataPtr()),
+              static_cast<float *>(grad_b->DataPtr()), a->NumElements() / width,
+              width, static_cast<const float *>(a->DataPtr()),
+              static_cast<const float *>(b->DataPtr()));
+    } else if (dtype == DataType::kFLOAT32) {
+      launch.template operator()<float, float>();
+    } else if (grad_output->Dtype() == DataType::kFLOAT32) {
+      launch.template operator()<nv_bfloat16, float>();
+    } else {
+      launch.template operator()<nv_bfloat16, nv_bfloat16>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+    RecordNativeStride("ElementwiseBinaryBackward", *grad_output,
+                       suffix ? "suffix mul reduction" : "row scale reduction");
+    return {grad_a, grad_b};
+  }
   DISPATCH_WITH_DEFAULT(
       grad_output->Dtype(), return BinaryBackward(
                                 grad_output, a, b, a->Dims(), b->Dims(),

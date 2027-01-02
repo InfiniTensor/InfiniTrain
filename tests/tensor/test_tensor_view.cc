@@ -1,9 +1,14 @@
+#include <stddef.h>
+#include <stdint.h>
+
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 

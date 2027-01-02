@@ -58,7 +58,7 @@ std::shared_ptr<Tensor> ConcatForward(
   std::vector<std::shared_ptr<Tensor>> sources;
   sources.reserve(inputs.size());
   for (const auto &t : inputs) {
-    sources.push_back(t->IsContiguous() ? t : t->CopiedContiguous());
+    sources.push_back(t->ContiguousForOp("ConcatForward"));
   }
 
   const int64_t outer_size =
