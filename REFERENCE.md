@@ -1,7 +1,7 @@
 # 参考资源说明（REFERENCE.md）
 
 > 对应 `HONOR_CODE.md` 情况 2：本次提交参考了外部开源代码、框架实现、文档与论文，以下逐条如实披露。
-> GitHub ID：`bluemoon-o2`；赛题：2026 秋季启元人工智能大赛训练系统赛道 `T2-2-2`（InfiniTrain 小型视觉模型训练支持）。
+> 参赛成员：张乐行（GitHub ID：`bluemoon-o2`）、朱祖阳（GitHub ID：`keynary`）；赛题：2026 秋季启元人工智能大赛训练系统赛道 `T2-2-2`（InfiniTrain 小型视觉模型训练支持）。
 > 本文件覆盖提交 `feat(vision): add CIFAR-10 training support` 涉及的 `infini_train/`、`example/cifar10/`、`tests/`、`CMakeLists.txt` 与 `docs/cv_*.md`。
 
 ---
@@ -113,4 +113,4 @@
 
 ## 独立完成声明
 
-除上述明确列出的参考资源外，本次提交的视觉算子、Module/Buffer 语义、网络定义、CIFAR-10 数据读取与增强、训练/评估/Checkpoint/DDP/AMP 入口、CPU/CUDA kernel 改写、测试与文档均为本人（GitHub ID：`bluemoon-o2`）在比赛期间独立设计、编写和整理完成。未复制其他参赛选手的代码或方案，未接受第三方代码支持。所参考的开源实现仅用于理解语义、核对接口与算法结构，并已在代码注释和本文档中标注；所有测试、精度与性能数据均来自本地或赛题提供硬件的实际运行。
+除上述明确列出的参考资源外，本次提交的视觉算子、Module/Buffer 语义、网络定义、CIFAR-10 数据读取与增强、训练/评估/Checkpoint/DDP/AMP 入口、CPU/CUDA kernel 改写、测试与文档均为本团队成员（张乐行，GitHub ID：`bluemoon-o2`；朱祖阳，GitHub ID：`keynary`）在比赛期间独立设计、编写和整理完成。未复制其他参赛选手的代码或方案，未接受第三方代码支持。所参考的开源实现仅用于理解语义、核对接口与算法结构，并已在代码注释和本文档中标注；所有测试、精度与性能数据均来自本地或赛题提供硬件的实际运行。
