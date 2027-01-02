@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 
 #include <cub/warp/warp_reduce.cuh>
@@ -742,6 +743,42 @@ void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
       output, inputs...);
 }
 
+// One block owns each RHS gradient. Form each product in FP32, then sum
+// in a fixed FP64 tree so the reduction does not overflow at FP32 range.
+template <bool LastAxis, int Columns, int Workers, typename FuncA,
+          typename FuncB>
+__global__ void BinaryBackwardReduce(const float *dy, const float *a,
+                                     const float *b, float *da, float *db,
+                                     size_t count, size_t span, FuncA fn_a,
+                                     FuncB fn_b) {
+  static_assert(Workers > 0 && (Workers & (Workers - 1)) == 0);
+  __shared__ double partial[Workers][Columns];
+  const int x = threadIdx.x;
+  const int y = threadIdx.y;
+  for (size_t tile = size_t(blockIdx.x) * Columns; tile < count;
+       tile += size_t(gridDim.x) * Columns) {
+    const size_t col = tile + x;
+    double sum = 0;
+    if (col < count) {
+      const float rhs = b ? b[col] : 0.f;
+      for (size_t j = y; j < span; j += Workers) {
+        const size_t i = LastAxis ? col * span + j : j * count + col;
+        const float lhs = a ? a[i] : 0.f;
+        da[i] = dy[i] * fn_a(lhs, rhs);
+        sum += static_cast<double>(dy[i] * fn_b(lhs, rhs));
+      }
+    }
+    partial[y][x] = sum;
+#pragma unroll
+    for (int step = Workers / 2; step > 0; step /= 2) {
+      __syncthreads();
+      if (y < step) partial[y][x] += partial[y + step][x];
+    }
+    if (y == 0 && col < count) db[col] = static_cast<float>(partial[0][x]);
+    __syncthreads();
+  }
+}
+
 // launch binary operator's backward kernel
 template <typename T, typename FuncA, typename FuncB, typename... Inputs>
 void LaunchBackward(FuncA fun_a, FuncB fun_b,
@@ -763,6 +800,8 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
 
   const auto &out_dims = grad_output->Dims();
   const size_t num_elements = grad_output->NumElements();
+  auto [input_a_ptr, input_b_ptr] = std::make_tuple(
+      static_cast<const T *>(inputs ? inputs->DataPtr() : nullptr)...);
 
   // Fast path: no broadcast, contiguous — skip cudaMalloc/Memcpy/CalcOffset.
   // The IsContiguous() guard ensures non-contiguous grad_output falls back to
@@ -770,12 +809,6 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   // support is added later.
   if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims) &&
       grad_output->IsContiguous()) {
-    auto extract_ptrs = [](const auto &...ts) {
-      return std::make_tuple(
-          static_cast<const T *>(ts ? ts->DataPtr() : nullptr)...);
-    };
-    auto [input_a_ptr, input_b_ptr] = extract_ptrs(inputs...);
-
     constexpr int VecSize = kVecSize<T>;
     // Use vectorized kernel if all pointers are 16-byte aligned and numel is
     // large enough
@@ -821,6 +854,42 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
 
   if constexpr (std::is_same_v<T, float>) {
+    const size_t count = output_b->NumElements();
+    if (count > 0 && count < num_elements && a_dims == out_dims &&
+        grad_output->IsContiguous() &&
+        ((!inputs || inputs->IsContiguous()) && ...)) {
+      // A per-row scale [..., 1] or a dense suffix [1, ..., 1, D, C].
+      // A singleton between two varying axes needs the general offsets.
+      const auto *rhs = meta.b_shape;
+      const auto *end = rhs + meta.ndim;
+      const auto *first =
+          std::find_if(rhs, end, [](int64_t d) { return d != 1; });
+      const bool last_axis = meta.ndim > 0 && rhs[meta.ndim - 1] == 1 &&
+                             std::equal(rhs, end - 1, out_dims.begin());
+      const bool suffix =
+          std::equal(first, end, out_dims.begin() + (first - rhs));
+      if (last_axis || suffix) {
+        const size_t span = num_elements / count;
+        if (last_axis) {
+          const int blocks = std::min<size_t>(count, 65535);
+          BinaryBackwardReduce<true, 1, 256>
+              <<<blocks, dim3(1, 256), 0, stream>>>(
+                  grad_output_ptr, input_a_ptr, input_b_ptr, output_a_ptr,
+                  output_b_ptr, count, span, fun_a, fun_b);
+        } else {
+          const int blocks = std::min<size_t>((count + 7) / 8, 65535);
+          BinaryBackwardReduce<false, 8, 32>
+              <<<blocks, dim3(8, 32), 0, stream>>>(
+                  grad_output_ptr, input_a_ptr, input_b_ptr, output_a_ptr,
+                  output_b_ptr, count, span, fun_a, fun_b);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+    // Keep zero-initialization on the general atomic path.
+    output_a->Fill(0.f);
+    output_b->Fill(0.f);
     LaunchKernel<T>(
         [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
           const int block_threads = static_cast<int>(block.x);
@@ -1047,17 +1116,12 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
   auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
 
-  // Only Fill(0) when broadcast is needed (atomicAdd requires zero-init).
-  // The no-broadcast fast path writes every element directly.
+  // FP32 initializes its outputs only in the atomic fallback.
   const bool needs_broadcast =
       !ShapesEqual(a_dims, b_dims) || !ShapesEqual(a_dims, grad_output->Dims());
 
   switch (promoted_type) {
     DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
-                      grad_b->Fill(0.0f);
-                    }
                     LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
                                           b_dims, grad_output_promoted,
                                           a_promoted, b_promoted);
